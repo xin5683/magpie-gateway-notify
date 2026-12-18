@@ -1,0 +1,7 @@
+interface:
+  display_name: "Feishu Card JSON 2.0"
+  short_description: "创建、修改、校验并发送飞书卡片 JSON 2.0"
+  default_prompt: "Use $feishu-card to build a Feishu card JSON 2.0, validate it offline with scripts/validate_card.py, then send it with .ci/feishu_cli/feishu.sh."
+
+policy:
+  allow_implicit_invocation: true

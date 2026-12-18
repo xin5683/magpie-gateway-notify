@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test"
 import { createHmac } from "node:crypto"
 import { readFileSync, readdirSync } from "node:fs"
 import { onRequest, onResponse, onSignIn, signInMessage, reset, settled, options, duration, message } from "./notify.hooks.mjs"
-import { opensTurn, ending, hasTools, firstWords, compacting, continued, notificationOnly, background, subagent, progressSummary } from "./turn.mjs"
+import { opensTurn, ending, hasTools, firstWords, compacting, continued, notificationOnly, background, subagent, progressSummary, recap } from "./turn.mjs"
 import { send, usable } from "./channels.mjs"
 
 const realFetch = globalThis.fetch
@@ -725,6 +725,47 @@ test("a progress-summary request is a side call: it neither opens nor closes a t
   expect(JSON.parse(calls[0].body).message).toContain("took 2 h 47 min")
 })
 
+// Claude Code 2.1.259 (from the binary): when you come back after being
+// away, or on /recap, the CLI forks the conversation, tools and all, with
+// this prompt as the newest user message, and shows the reply as a one-line
+// recap. Nothing the user typed: it must neither open nor close a turn.
+const recapBody = { model: "m", tools, messages: [
+  { role: "user", content: "fix the test" },
+  { role: "assistant", content: [{ type: "text", text: "All tests pass now." }] },
+  { role: "user", content: "The user stepped away and is coming back. Recap in under 40 words, 1-2 plain sentences, no markdown. Lead with the overall goal and current task, then the one next action. Skip root-cause narrative, fix internals, secondary to-dos, and em-dash tangents." },
+] }
+const recapReply = { type: "message", role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Fixing the flaky test; next, tidy the helper." }] }
+
+test("Claude Code's session recap is a side call: it neither opens nor closes a turn", async () => {
+  expect(recap(recapBody, "anthropic")).toBe(true)
+  // it offers tools and looks like a user turn otherwise: that is why it needs the check
+  expect(hasTools(recapBody, "anthropic")).toBe(true)
+  expect(opensTurn(recapBody, "anthropic")).toBe(true)
+  expect(recap(aUser, "anthropic")).toBe(false)
+  // the same words quoted by the user are not a recap request
+  expect(recap({ messages: [{ role: "user", content: "why did you send 'The user stepped away and is coming back. Recap in under 40 words'?" }] }, "anthropic")).toBe(false)
+  expect(recap(recapBody, "chat")).toBe(false)
+  // with minMinutes 0 the recap would push a "done" of its own seconds after the real turn
+  await exchange("anthropic", aUser, aFinal, { options: { minMinutes: 0 } })
+  await exchange("anthropic", recapBody, recapReply, { options: { minMinutes: 0 } })
+  expect(calls).toHaveLength(1)
+})
+
+test("a recap while a turn runs neither restarts its clock nor ends it", async () => {
+  const c = ctx("anthropic", { options: { minMinutes: 0 } })
+  onRequest(aUser, c)
+  minutes(4)
+  const rc = ctx("anthropic", { options: { minMinutes: 0 } })
+  onRequest(recapBody, rc)
+  expect(rc.state.notify).toBeUndefined()
+  onResponse(recapReply, rc) // no state: the recap's reply touches nothing
+  minutes(1)
+  onResponse(aFinal, c)
+  await settled()
+  expect(calls).toHaveLength(1)
+  expect(JSON.parse(calls[0].body).message).toContain("took 5 min")
+})
+
 test("captured 2.1.325: an agent that stops with background work of its own is interim until it notifies again", async () => {
   expect(background(cc("agent-interim-05").body, "anthropic").interim).toEqual(["toolu_ag_int"])
   expect(await replayIn(CC, "anthropic", "agent-interim", 2)).toEqual([0, 0, 0, 0, 0, 0, 1])
@@ -978,16 +1019,59 @@ test("each channel posts where and what its service documents", async () => {
   expect(JSON.parse(calls.at(-1).body)).toEqual({ title: "T", body: "B", event: { kind: "done" } })
 })
 
-test("Feishu and DingTalk sign with the robot's secret", async () => {
+test("Feishu sends an interactive card and signs it with the robot's secret", async () => {
   await send({ type: "feishu", webhook: "https://open.feishu.cn/open-apis/bot/v2/hook/x", secret: "s3" }, m)
   const f = JSON.parse(calls.at(-1).body)
-  expect(f.msg_type).toBe("text")
+  expect(f.msg_type).toBe("interactive")
   expect(f.sign).toBe(createHmac("sha256", `${f.timestamp}\ns3`).update("").digest("base64"))
+  expect(f.card.schema).toBe("2.0")
+  expect(f.card.header.title.content).toBe("T")
+  expect(f.card.header.template).toBe("green")
+  expect(f.card.body.elements[0].text).toEqual({ tag: "plain_text", content: "B" })
 
   await send({ type: "dingtalk", webhook: "https://oapi.dingtalk.com/robot/send?access_token=x", secret: "SEC" }, m)
   const u = new URL(calls.at(-1).url)
   const ts = u.searchParams.get("timestamp")
   expect(u.searchParams.get("sign")).toBe(createHmac("sha256", "SEC").update(`${ts}\nSEC`).digest("base64"))
+})
+
+test("a Feishu card: the header names the task, fields become tiles, the reply stays plain text", async () => {
+  const o = options({ lang: "zh", includeText: true, maxTextLength: 20 })
+  const done = message({ agent: "claude", model: "claude-opus", cwd: "/w/magpie-plugins" }, 12 * 60_000, true, "All *tests* pass", o)
+  await send({ type: "feishu", webhook: "https://x" }, done)
+  let c = JSON.parse(calls.at(-1).body).card
+  expect(c.header.title.content).toBe("magpie-plugins") // the task, not agent and state
+  expect(c.header.template).toBe("green")
+  expect(c.header.icon).toEqual({ tag: "standard_icon", token: "done_outlined", color: "green" })
+  expect(c.body.elements[0].tag).toBe("column_set")
+  expect(c.body.elements[0].columns.map((col) => col.elements.map((e) => e.text.content))).toEqual([
+    ["Agent", "Claude Code"], ["用时", "12 分钟"], ["模型", "claude-opus"],
+  ])
+  // plain_text in a foldable panel, not markdown: the reply can't restyle the card
+  expect(c.body.elements[1].tag).toBe("collapsible_panel")
+  expect(c.body.elements[1].expanded).toBe(true)
+  expect(c.body.elements[1].header.title.content).toBe("回复")
+  expect(c.body.elements[1].elements[0].text).toEqual({ tag: "plain_text", content: "All *tests* pass", text_color: "grey" })
+
+  const en = message({ agent: "claude", cwd: "" }, 60_000, true, "ok", options({ includeText: true }))
+  await send({ type: "feishu", webhook: "https://x" }, en)
+  c = JSON.parse(calls.at(-1).body).card
+  expect(c.body.elements[1].header.title.content).toBe("Reply")
+
+  const failed = message({ agent: "codex", cwd: "" }, 60_000, false, "", options({}))
+  await send({ type: "feishu", webhook: "https://x" }, failed)
+  c = JSON.parse(calls.at(-1).body).card
+  expect(c.header.title.content).toBe("Codex failed") // no project: the title stands in
+  expect(c.header.template).toBe("red")
+  expect(c.header.icon).toEqual({ tag: "standard_icon", token: "error-hollow_filled", color: "red" })
+  expect(c.body.elements[0].columns[0].elements.map((e) => e.text.content)).toEqual(["Agent", "Codex"])
+
+  await send({ type: "feishu", webhook: "https://x" }, signInMessage({ provider: "codex", providerName: "Codex", account: "me@example.com", state: "signed-out" }, options({})))
+  c = JSON.parse(calls.at(-1).body).card
+  expect(c.header.title.content).toBe("Codex account me@example.com signed out")
+  expect(c.header.template).toBe("orange")
+  expect(c.header.icon).toEqual({ tag: "standard_icon", token: "warning_outlined", color: "orange" })
+  expect(c.body.elements[0].text).toEqual({ tag: "plain_text", content: "Sign in again in magpie." })
 })
 
 test("a channel missing what it needs is dropped from the options", () => {
@@ -1098,6 +1182,11 @@ test("the page is declared and shipped", () => {
   expect(pkg.magpie.page.file).toBe("page/index.html")
   for (const f of ["index.html", "app.js", "i18n.js", "style.css"]) expect(readdirSync(new URL("./page/", import.meta.url))).toContain(f)
   expect(pkg.files).toEqual(expect.arrayContaining(["page/*.html", "page/*.js", "page/*.css"]))
+})
+
+test("every module the hooks import is shipped", () => {
+  const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"))
+  for (const f of ["notify.hooks.mjs", "turn.mjs", "channels.mjs", "feishu.mjs"]) expect(pkg.files).toContain(f)
 })
 
 // ---- claude 2.1.330: progress summaries written from short notes ----

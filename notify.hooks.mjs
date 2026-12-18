@@ -11,7 +11,7 @@
 // message to the channels and returns at once. Nothing here throws, and
 // nothing is awaited on the request's path: a broken channel must never
 // touch the request.
-import { hasTools, opensTurn, ending, firstWords, compacting, continued, background, subagent, progressSummary } from "./turn.mjs"
+import { hasTools, opensTurn, ending, firstWords, compacting, continued, background, subagent, progressSummary, recap } from "./turn.mjs"
 import { send, usable } from "./channels.mjs"
 
 // open conversations: key -> { key, base, start, seen, agent, model, cwd, busy, waiting, nested, failed, background, compactedAt }
@@ -68,13 +68,13 @@ export const defaults = {
 
 const words = {
   en: {
-    done: "done", failed: "failed", took: "took", model: "Model", h: "h", min: "min", s: "s",
+    done: "done", failed: "failed", took: "took", model: "Model", agent: "Agent", h: "h", min: "min", s: "s",
     signedOut: (p, a) => `${p} account ${a} signed out`,
     ending: (p, a, d) => `${p} account ${a}: sign-in ends in ${d} day${d === 1 ? "" : "s"}`,
     signInAgain: "Sign in again in magpie.",
   },
   zh: {
-    done: "完成", failed: "失败", took: "用时", model: "模型", h: "小时", min: "分钟", s: "秒",
+    done: "完成", failed: "失败", took: "用时", model: "模型", agent: "Agent", h: "小时", min: "分钟", s: "秒",
     signedOut: (p, a) => `${p} 账号 ${a} 已登出`,
     ending: (p, a, d) => `${p} 账号 ${a} 的登录将在 ${d} 天后失效`,
     signInAgain: "请在 magpie 中重新登录。",
@@ -172,6 +172,8 @@ export function onRequest(body, ctx) {
     // then be taken for a conversation of its own once the parent has been
     // quiet a while, pushing in the middle of the work
     if (progressSummary(body, ctx?.protocol)) return undefined
+    // a session recap (the away summary or /recap): not the user's words
+    if (recap(body, ctx?.protocol)) return undefined
     if (!hasTools(body, ctx.protocol)) return undefined
     let turn = turns.get(key)
     const resumed = !turn && continued(body, ctx.protocol)
@@ -323,14 +325,20 @@ export function message(turn, ms, ok, text, o) {
   const agent = names[turn.agent] ?? (turn.agent ? turn.agent[0].toUpperCase() + turn.agent.slice(1) : "Agent")
   const project = turn.cwd ? turn.cwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop() : ""
   const title = `${ok ? "✅" : "❌"} ${agent} ${ok ? w.done : w.failed}${project ? ` · ${project}` : ""}`
+  const fields = [{ label: w.agent, value: agent }, { label: w.took, value: duration(ms, w) }]
+  if (turn.model) fields.push({ label: w.model, value: turn.model })
   const lines = [`${w.took} ${duration(ms, w)}`]
   if (turn.model) lines.push(`${w.model}: ${turn.model}`)
+  let excerpt = ""
   if (o.includeText && text && o.maxTextLength) {
     const flat = text.replace(/\s+/g, " ").trim()
-    if (flat) lines.push("", flat.length > o.maxTextLength ? `${flat.slice(0, o.maxTextLength)}…` : flat)
+    if (flat) {
+      excerpt = flat.length > o.maxTextLength ? `${flat.slice(0, o.maxTextLength)}…` : flat
+      lines.push("", excerpt)
+    }
   }
   return {
-    title, body: lines.join("\n"), ok,
+    title, body: lines.join("\n"), ok, fields, excerpt, lang: o.lang,
     event: { kind: ok ? "done" : "failed", agent: turn.agent, model: turn.model, project, seconds: Math.round(ms / 1000) },
   }
 }

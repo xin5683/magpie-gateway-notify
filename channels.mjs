@@ -2,6 +2,7 @@
 // the user chose, with their own topic, key or webhook; nothing is sent
 // anywhere else. send() never throws: it answers { ok, status?, error? }.
 import { createHmac } from "node:crypto"
+import { card } from "./feishu.mjs"
 
 const TIMEOUT = 10_000
 
@@ -46,9 +47,10 @@ export const kinds = {
     return post(url, { title: m.title, desp: m.body }, {}, true)
   },
 
-  // 飞书 / Lark custom robot, with its optional signing secret
+  // 飞书 / Lark custom robot, with its optional signing secret; the push is
+  // an interactive card, which the robot's webhook takes as a top-level card
   feishu: (c, m) => {
-    const body = { msg_type: "text", content: { text: `${m.title}\n${m.body}` } }
+    const body = { msg_type: "interactive", card: card(m) }
     if (c.secret) {
       const timestamp = String(Math.floor(Date.now() / 1000))
       body.timestamp = timestamp

@@ -210,6 +210,24 @@ export function progressSummary(body, protocol) {
   return t.length > 0 && t.at(-1).trimStart().startsWith(PROGRESS)
 }
 
+// Claude Code's session recap (shown when you come back after being away,
+// and the /recap command): it forks the conversation, tools and all, with
+// this prompt as the newest user message, and shows the reply as a
+// one-line recap. It carries none of the user's words, so it neither opens
+// nor closes a turn. From the claude binary (2.1.259): both the automatic
+// away summary and /recap send it through the same generator.
+const RECAP = "The user stepped away and is coming back. Recap in under 40 words"
+
+// recap: the request asks for a session recap; it neither opens nor closes
+// a turn, and leaves a turn already open alone
+export function recap(body, protocol) {
+  if (protocol !== "anthropic") return false
+  const last = lastUser(body)
+  if (!isObj(last) || last.role !== "user") return false
+  const t = texts(last.content)
+  return t.length > 0 && t.at(-1).trimStart().startsWith(RECAP)
+}
+
 // Claude Code's background agents. The Agent tool can return at once ("Async
 // agent launched successfully"), and the Workflow tool always does ("Workflow
 // launched in background"): LAUNCHED, by the tool that answers so. SendMessage
