@@ -127,7 +127,7 @@ node screen.mjs --server http://192.168.31.36:18080 --topic magpie-claude-status
 curl -s "http://192.168.31.36:18080/magpie-claude-status/json?poll=1&since=all" | jq -c 'select(.event=="message") | .message | fromjson | select(.kind=="done")'
 ```
 
-The full wire protocol — envelope, every field of every kind, ordering and reading rules, versioning — is in [PROTOCOL.md](./PROTOCOL.md) (Chinese), with the event schema in [protocol.schema.json](./protocol.schema.json).
+The full wire protocol — starting with what the screen can send (the seven events), then the envelope, every field of every kind, ordering and reading rules, versioning — is in [PROTOCOL.md](./PROTOCOL.md) (Chinese), with the event schema in [protocol.schema.json](./protocol.schema.json).
 
 With `format: "text"` the message is the human lines instead (what the ntfy app shows cleanly); the envelope's `title`, `priority` and `tags` are the same either way.
 

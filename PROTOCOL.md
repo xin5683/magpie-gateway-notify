@@ -1,8 +1,44 @@
 # 状态屏幕通信协议 — v1
 
-`notify` 插件（`@magpie-community/gateway-notify`）打开状态屏幕（`screen.enabled` 且配置了 `screen.topic`）后，按本协议向 ntfy 主题发布事件。本文描述传输方式、ntfy 信封、事件对象的每个字段、各 `kind` 的字段与语义，以及消费端读取规则。事件的机器可读定义见 [`protocol.schema.json`](./protocol.schema.json)（JSON Schema 2020-12）。
+`notify` 插件（`@magpie-community/gateway-notify`）打开状态屏幕（`screen.enabled` 且配置了 `screen.topic`）后，按本协议向 ntfy 主题发布事件。本文先说明能收到哪些能力（§1 能力总览），再讲传输方式、ntfy 信封、事件对象的每个字段、各 `kind` 的字段与语义，以及消费端读取规则。事件的机器可读定义见 [`protocol.schema.json`](./protocol.schema.json)（JSON Schema 2020-12）。
 
-## 1. 传输
+## 1. 能力总览（能收到什么）
+
+这个状态屏幕能提供的能力，就是下面 7 种事件。一次模型运行（一个**回合**）从 `start` 开始，中途按实际情况穿插 `tool` / `resume` / `waiting` / `heartbeat`，最后以 `done` 或 `failed` 结束：
+
+| 能力（`kind`） | 什么时候提交 | 能拿到什么 |
+|---|---|---|
+| `start` 回合开始 | 用户的话到达模型时；运行中被用户的新消息重启时也会再发一条（带 `restarted: true`） | 哪个 agent（`agent` / `agentName`）、模型 `model`、项目和目录（`project` / `cwd`）、来源电脑 `via`、会话 `session`、回合 `turn`、用户提问 `query`（`showQuery` 可关） |
+| `tool` 请求工具 | 模型回复里要调用工具时 | 工具名 `tools`、调用数 `count`、每次调用的 `{ name, brief }`（`brief` 是入参摘要，`showInputs` 可关） |
+| `resume` 继续思考 | 工具执行完、结果回到模型时 | 刚完成的工具 `tool` / `tools` 及执行耗时 `elapsedMs` / `seconds` |
+| `waiting` 等待后台代理 | 主回复结束，但 Claude Code 启动的后台代理还在运行 | 仍在运行的后台代理数量 `background` |
+| `heartbeat` 仍在运行 | 回合安静超过 `heartbeatSeconds` 时周期性提交（设为 `0` 关闭） | 当前状态 `state`（`tool` / `waiting` / `thinking`）、正在跑的工具 `tool`、已运行时间 `elapsedMs` / `seconds`、提问 `query`（`showQuery` 可关） |
+| `done` 完成 | 模型给出最终回答、不再请求工具 | 整个回合的耗时 `elapsedMs` / `seconds`；`includeText` 开启时还有回答摘要 `excerpt` |
+| `failed` 失败 | 请求失败且 `failureHoldSeconds` 内没有重试或新消息 | 整个回合的耗时 `elapsedMs` / `seconds`（按失败发生时刻计） |
+
+一个回合的典型序列：
+
+```
+start (seq 1) → tool (2) → resume (3) → tool (4) → resume (5) → … → done (n)
+                       ↘ waiting（等后台代理）↗（主对话恢复后继续）
+回合安静超过 heartbeatSeconds 时，任意位置穿插 heartbeat (2, 3, …)
+```
+
+每条事件都附带同样的上下文，不需要自己拼：`turn`（回合 id）、`seq`（回合内序号）、`time`（毫秒时间）、`agent` / `agentName`、`model`、`project` / `cwd`、`via`（来源电脑）、`session`，以及可读的 `title` / `text`。字段细节见 §4、§5。
+
+**不提交的内容**（设计上刻意排除）：
+
+- 子代理（subagent）内部的步骤；无工具的旁路请求（标题、摘要、探测）；上下文压缩（compaction）摘要；会话 recap。
+- 模型回答正文：默认只发元数据；`includeText` 开启时仅在 `done` / `failed` 里带一段 `excerpt`。
+- 用户提问与工具入参：`showQuery` / `showInputs` 关闭后，相应字段不出现或为空串（见 §7）。
+
+**前提与边界**：
+
+- 只覆盖经过该 magpie 网关的请求；多台电脑经网关转发时需开启 `allOrigins: true`，此时 `agent` 是真实客户端，`via` 列出经过的电脑。
+- 多个 Claude Code 会话可以同时运行：每个会话是独立的 `turn`，各有自己的 `seq` 和心跳，事件在流里交错出现（见 §8）。
+- 回合状态保存在插件内存中：插件宿主或 magpie 重启会丢失进行中的回合（该回合不会有 `done` / `failed`）。
+
+## 2. 传输
 
 状态屏幕就是一个 [ntfy](https://ntfy.sh) 主题：插件发布，订阅端读取。
 
@@ -17,9 +53,9 @@
 - **内容**：`screen.format: "json"`（默认）时，**信封的 `message` 字段就是事件本身**（一个 JSON 对象序列化成的字符串）。ntfy 会丢弃发布体中不属于信封的自定义字段，所以结构化事件放在 `message` 里。`screen.format: "text"` 时 `message` 是给人看的纯文本，不含结构化事件；程序消费请使用默认的 `"json"`。
 - 主题内容可能包含隐私信息：`screen.showQuery` 决定是否包含你的提问，`screen.showInputs` 决定是否包含工具入参摘要。请使用自建 ntfy + `screen.token`，或一个别人猜不到的主题名。
 
-参考订阅器：`node screen.mjs --server <server> --topic <topic> --json`，每条消息打印一行 `{ id, time, topic, title, priority, tags, event }`（见 §8）。
+参考订阅器：`node screen.mjs --server <server> --topic <topic> --json`，每条消息打印一行 `{ id, time, topic, title, priority, tags, event }`（见 §9）。
 
-## 2. ntfy 信封（envelope）
+## 3. ntfy 信封（envelope）
 
 `/json` 流的每一行是一个 ntfy 信封。`event` 不为 `"message"` 的行（`"open"`、`"keepalive"` 等）是流控制事件，没有事件数据，必须跳过。
 
@@ -31,9 +67,9 @@
 | `event` | string | 已发布消息为 `"message"`；`"open"`、`"keepalive"` 等为流控制 |
 | `topic` | string | 主题名（即 `screen.topic`） |
 | `title` | string | 消息标题，与事件的 `title` 相同 |
-| `message` | string | 事件本体（§3）的 JSON 字符串（`format: "json"` 时） |
-| `priority` | integer 1–5 | ntfy 优先级（见 §5） |
-| `tags` | string[] | ntfy 标签（emoji 名称，见 §5） |
+| `message` | string | 事件本体（§4）的 JSON 字符串（`format: "json"` 时） |
+| `priority` | integer 1–5 | ntfy 优先级（见 §6） |
+| `tags` | string[] | ntfy 标签（emoji 名称，见 §6） |
 
 解析一条消息：
 
@@ -42,14 +78,14 @@ if (envelope.event !== "message") continue   // 跳过 open / keepalive / …
 const event = JSON.parse(envelope.message)   // 结构化事件
 ```
 
-## 3. 事件对象（公共字段）
+## 4. 事件对象（公共字段）
 
 无论 `kind` 是什么，每个事件都包含以下字段：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `v` | integer | 协议版本，固定为 `1`。消费端应忽略不认识的字段；遇到不认识的 `v` 可以拒绝处理 |
-| `kind` | string | 事件类型：`start`、`tool`、`resume`、`waiting`、`heartbeat`、`done`、`failed`（§4） |
+| `kind` | string | 事件类型：`start`、`tool`、`resume`、`waiting`、`heartbeat`、`done`、`failed`（§5） |
 | `seq` | integer ≥ 1 | 回合内事件序号：1、2、3……同一 `turn` 内严格递增 |
 | `time` | integer | 事件发生时间，**毫秒**（Unix 时间戳） |
 | `turn` | string | 回合 id（不透明字符串，如 `"ghux97"`）：同一回合所有事件相同；下一次运行开始会换新 id |
@@ -70,7 +106,7 @@ const event = JSON.parse(envelope.message)   // 结构化事件
 - 上一回合**仍在运行**时用户又发了新消息（打断重启）→ **`turn` id 不变，`seq` 继续递增**，插件会补发一条带 `restarted: true` 的 `start` 事件，之后所有 `elapsedMs`/`seconds` 从这条新消息起算。
 - 上下文压缩（compaction）不改变 `turn` id。
 
-## 4. 事件类型（kind）
+## 5. 事件类型（kind）
 
 `kind` 共 7 种。每种自己的字段只出现在该种事件里（`tools`、`tool`、`query`、`elapsedMs`、`seconds` 会在多种事件中复用）。
 
@@ -174,15 +210,7 @@ const event = JSON.parse(envelope.message)   // 结构化事件
 {"v":1,"kind":"failed","seq":6,"time":1798338470000,"turn":"k2ab9x","…":"…","ok":false,"elapsedMs":60000,"seconds":60,"title":"❌ Claude Code 失败 · magpie-gateway-notify","text":"用时 1 分钟\n模型: claude-opus-4-7"}
 ```
 
-### 一个完整回合
-
-```
-start (seq 1) → tool (2) → resume (3) → tool (4) → resume (5) → … → done (n)
-                       ↘ waiting（等后台代理）↗（主对话恢复后继续）
-回合安静超过 heartbeatSeconds 时，任意位置穿插 heartbeat (2, 3, …)
-```
-
-## 5. 优先级与标签
+## 6. 优先级与标签
 
 ntfy 优先级（1 最低 … 5 最高）与 tags：
 
@@ -198,7 +226,7 @@ ntfy 优先级（1 最低 … 5 最高）与 tags：
 
 这些只是给 ntfy 客户端的提示。程序判断状态请用 `kind`、`ok`、`state`，不要依赖 `title`、`tags` 或 `priority` 的文案。所有事件（包括 `start`/`done`/`failed`）的 `title` 都以 ` · <project>` 结尾（没有项目时不加），在 ntfy App / 网页里同时看多个会话时可据此区分项目。
 
-## 6. 消费端读取规则
+## 7. 消费端读取规则
 
 - **排序**：同一 `turn` 内按 `seq` 排序（严格递增）。网络投递顺序不保证与 `seq` 一致。
 - **去重**：按信封 `id` 去重；同一 `turn` 里已见过的 `seq` 可忽略。
@@ -207,17 +235,17 @@ ntfy 优先级（1 最低 … 5 最高）与 tags：
 - **隐私开关只删字段，不改变 kind 和 seq**：`showQuery: false` → 没有 `query`；`showInputs: false` → 所有 `calls[].brief` 为 `""`；`includeText: false` → 没有 `excerpt`。
 - **判断是否结构化**：仅当 `screen.format` 为 `"json"`（默认）时，`JSON.parse(envelope.message)` 得到的对象才有 `v` 和 `kind`。`format: "text"` 时消息只是人类可读的 `text`。
 - **来源**：网关上的屏幕要处理其它 magpie 转发的请求，需开启 `allOrigins: true`；此时 `agent` 是真实客户端（`"claude"`），`via` 列出经过的电脑。
-- **多会话并发**：同一话题上可以同时有多个 Claude Code 会话的回合交错出现；每个回合有独立的 `turn`、`seq` 和 `session`/`project` 字段，按 `turn` 分组即可分开，详见 §7。
+- **多会话并发**：同一话题上可以同时有多个 Claude Code 会话的回合交错出现；每个回合有独立的 `turn`、`seq` 和 `session`/`project` 字段，按 `turn` 分组即可分开，详见 §8。
 - 嵌套子代理（subagent）内部的步骤永远不会发出。
 
-## 7. 多会话并发（多个 Claude Code 同时运行）
+## 8. 多会话并发（多个 Claude Code 同时运行）
 
 一个 ntfy 主题可以同时承载多个 Claude Code 会话，插件保证它们互不串台：
 
 - **回合按会话隔离**：回合键由 magpie 的 `session` 加上会话首个用户消息的哈希组成（没有 `session` 时退化为 agent + 工作目录 + 首个用户消息）。不同 Claude Code 会话的 `session` 不同 → 各自独立的回合对象、独立的 `turn` id、独立的 `seq`（各自从 1 递增）、独立的心跳定时器和开始时间。
 - **每条事件自带身份**：`session`、`project`、`cwd`、`via`、`turn` 随每条事件发出；一个回合的事件永远只带它自己的这些字段。
 - **标题带项目名**：所有事件标题末尾是 ` · <project>`（如 `🔧 Bash · proj-a`、`⏱ 运行中 · 1 分钟 · proj-a`），在 ntfy App / 网页里也能区分不同项目。
-- **事件会交错**：多个会话同时运行时，它们的事件按发生顺序交错出现在同一主题里。消费端按 `turn` 分组、组内按 `seq` 排序即可还原每个会话的完整过程（§6）。同一会话内的子代理仍被排除。
+- **事件会交错**：多个会话同时运行时，它们的事件按发生顺序交错出现在同一主题里。消费端按 `turn` 分组、组内按 `seq` 排序即可还原每个会话的完整过程（§7）。同一会话内的子代理仍被排除。
 - **终端订阅器 `screen.mjs`**：跟踪"打开中"的回合（见过 `start` 且尚未 `done`/`failed`）。同时有多个回合打开时，每行标题前加 `[project#turn]` 标签并按 `turn` 着色；只剩一个回合时标题前不加标签，输出与单会话时相同：
 
 ```
@@ -231,7 +259,7 @@ ntfy 优先级（1 最低 … 5 最高）与 tags：
 
 超过 15 分钟没有任何事件的"打开"回合不再算打开（例如插件宿主重启丢了 `done`，残留回合不会一直给别的会话加标签）。`--json` 输出不做任何改动，`event.turn` / `event.session` 原样给出。
 
-## 8. 消费示例
+## 9. 消费示例
 
 参考订阅器 `screen.mjs`（Node 18+ / Bun，零依赖）：
 
@@ -279,6 +307,6 @@ for await (const chunk of res.body) {
 }
 ```
 
-## 9. 版本
+## 10. 版本
 
 `v` 是事件对象的协议版本，当前为 `1`。在 `v: 1` 内可能新增可选字段或新的 `kind` 值：消费端必须忽略不认识的字段和 `kind`。不兼容的变更会提升 `v`。信封格式属于 ntfy 自身，不受 `v` 约束。
