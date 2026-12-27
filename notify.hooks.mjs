@@ -11,12 +11,16 @@
 // message to the channels and returns at once. Nothing here throws, and
 // nothing is awaited on the request's path: a broken channel must never
 // touch the request.
-import { hasTools, opensTurn, ending, firstWords, compacting, continued, background, subagent, progressSummary, recap } from "./turn.mjs"
+import { hasTools, opensTurn, ending, firstWords, compacting, continued, background, subagent, progressSummary, recap, toolCalls, toolBrief } from "./turn.mjs"
 import { send, usable } from "./channels.mjs"
 
-// open conversations: key -> { key, base, start, seen, agent, model, cwd, busy, waiting, nested, failed, background, compactedAt }
+// open conversations: key -> { key, base, start, seen, agent, model, cwd, via, query, busy, waiting, nested, failed, background, compactedAt, lastTool, heartbeat, paused }
 //   base     the session (or agent and folder) the conversation runs in
 //   seen     when magpie last saw a request or reply of it
+//   agent    the agent the user talks to (ctx.caller.agent when another
+//            magpie passed the request on, else ctx.agent)
+//   via      the computers the request came through (ctx.caller.via)
+//   query    the user's last own words (ctx.query), for the status screen
 //   busy     requests of it whose onResponse hasn't come yet
 //   waiting  its last reply asked for a tool, so the agent is running one now
 //   nested   it first showed up while another top-level conversation in the
@@ -29,6 +33,10 @@ import { send, usable } from "./channels.mjs"
 //            user's next message drops it, since they have seen that report
 //   compactedAt  when it last asked for a compaction summary, so the
 //            conversation that goes on from the summary can find it
+//   lastTool { names, at } the tool calls the last reply asked for, while the
+//            agent runs them: the status screen's resume and heartbeat read it
+//   heartbeat  the status screen's heartbeat timer while the turn runs
+//   paused   the status screen already said the turn waits for background agents
 const turns = new Map()
 // the newest top-level conversation per base, for requests that carry no
 // user message to tell them apart (a Responses request continuing by id)
@@ -64,17 +72,23 @@ export const defaults = {
   lang: "en",
   accounts: true,
   accountCooldownMinutes: 60,
+  // the status screen: every step of a running turn published to an ntfy
+  // topic (start, tool, resume, waiting, heartbeat, done, failed), off until
+  // enabled with a topic. heartbeatSeconds 0 turns the heartbeat off
+  screen: { enabled: false, server: "", topic: "", token: "", heartbeatSeconds: 60, showQuery: true, showInputs: true },
 }
 
 const words = {
   en: {
     done: "done", failed: "failed", took: "took", model: "Model", agent: "Agent", h: "h", min: "min", s: "s",
+    via: "From", thinking: "thinking", running: "running", waiting: "waiting for background agents", background: "background agents", tool: "Tool",
     signedOut: (p, a) => `${p} account ${a} signed out`,
     ending: (p, a, d) => `${p} account ${a}: sign-in ends in ${d} day${d === 1 ? "" : "s"}`,
     signInAgain: "Sign in again in magpie.",
   },
   zh: {
     done: "完成", failed: "失败", took: "用时", model: "模型", agent: "Agent", h: "小时", min: "分钟", s: "秒",
+    via: "来源", thinking: "继续思考", running: "运行中", waiting: "等待后台代理", background: "后台代理", tool: "工具",
     signedOut: (p, a) => `${p} 账号 ${a} 已登出`,
     ending: (p, a, d) => `${p} 账号 ${a} 的登录将在 ${d} 天后失效`,
     signInAgain: "请在 magpie 中重新登录。",
@@ -97,6 +111,16 @@ export function options(raw) {
   o.enabled = o.enabled !== false
   // the page's switch: off sends nothing, whatever the channels
   if (!o.enabled) o.channels = []
+  const sc = o.screen && typeof o.screen === "object" ? o.screen : {}
+  o.screen = {
+    enabled: sc.enabled === true && o.enabled,
+    server: typeof sc.server === "string" ? sc.server.trim() : "",
+    topic: typeof sc.topic === "string" ? sc.topic.trim() : "",
+    token: typeof sc.token === "string" ? sc.token.trim() : "",
+    heartbeatSeconds: Math.max(0, Math.min(3600, Number(sc.heartbeatSeconds ?? defaults.screen.heartbeatSeconds) || 0)),
+    showQuery: sc.showQuery !== false,
+    showInputs: sc.showInputs !== false,
+  }
   o.accounts = o.accounts !== false
   o.accountCooldownMinutes = Math.max(0, Number(o.accountCooldownMinutes ?? defaults.accountCooldownMinutes) || 0)
   if (!words[o.lang]) o.lang = "en"
@@ -105,7 +129,34 @@ export function options(raw) {
 
 // where a request runs: magpie's session id when it has one, else the agent
 // in its folder. Claude Code's subagents share their parent's session.
-const baseOf = (ctx) => ctx?.session ? `s:${ctx.session}` : ctx?.agent && ctx?.cwd ? `a:${ctx.agent}|${ctx.cwd}` : ""
+const baseOf = (ctx) => ctx?.session ? `s:${ctx.session}` : who(ctx) && ctx?.cwd ? `a:${who(ctx)}|${ctx.cwd}` : ""
+
+// the agent the user is talking to: a request another magpie passed on
+// carries agent "magpie" and names the real agent in caller.agent
+const who = (ctx) => (typeof ctx?.caller?.agent === "string" && ctx.caller.agent) || ctx?.agent || ""
+// the computers a request came through (caller.via: the agent's first; none
+// when the agent runs on this computer), as one line
+const viaOf = (ctx) => {
+  const v = ctx?.caller?.via
+  if (Array.isArray(v)) return v.filter((x) => typeof x === "string" && x).join(" → ")
+  return typeof v === "string" ? v : ""
+}
+const agentLabel = (agent) => names[agent] ?? (agent ? agent[0].toUpperCase() + agent.slice(1) : "Agent")
+const projectOf = (turn) => turn.cwd ? turn.cwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop() : ""
+const oneLine = (s, max) => {
+  const flat = String(s ?? "").replace(/\s+/g, " ").trim()
+  return max > 0 && flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
+}
+
+// the status screen's own ntfy channel: its topic; its server, or the first
+// ntfy channel's, or ntfy.sh; its token when it has one
+function screenChannel(o) {
+  if (!o.screen?.enabled || !o.screen.topic) return null
+  const first = o.channels.find((c) => c.type === "ntfy" && c.server)
+  const c = { type: "ntfy", topic: o.screen.topic, server: o.screen.server || first?.server || "https://ntfy.sh" }
+  if (o.screen.token) c.token = o.screen.token
+  return usable(c) ? c : null
+}
 
 // a short, stable hash (FNV-1a) of a conversation's first words
 function hash(s) {
@@ -123,7 +174,14 @@ const ownOrigin = (ctx, o) => o.allOrigins || ctx?.origin == null || ctx.origin 
 function forget(key) {
   const t = turns.get(key)
   if (t?.failed) cancel(t.failed.timer)
+  if (t?.heartbeat) cancel(t.heartbeat)
+  if (t) { t.heartbeat = null; t.failed = null }
   turns.delete(key)
+}
+
+function stopBeat(turn) {
+  if (turn.heartbeat) cancel(turn.heartbeat)
+  turn.heartbeat = null
 }
 
 function prune(t) {
@@ -153,8 +211,10 @@ function compacted(base, t) {
 export function onRequest(body, ctx) {
   try {
     const o = options(ctx?.options)
-    if (!o.channels.length || !ownOrigin(ctx, o)) return undefined
-    if (o.agents.length && !o.agents.includes(ctx?.agent ?? "")) return undefined
+    const screen = screenChannel(o)
+    if ((!o.channels.length && !screen) || !ownOrigin(ctx, o)) return undefined
+    const agent = who(ctx)
+    if (o.agents.length && !o.agents.includes(agent)) return undefined
     const base = baseOf(ctx)
     if (!base) return undefined
     const first = firstWords(body, ctx?.protocol)
@@ -189,6 +249,8 @@ export function onRequest(body, ctx) {
         turn = old
       }
     }
+    let opened = false
+    let restarted = false
     if (turn?.failed) {
       // the agent retried, or the user went on after Esc: the failure was
       // not the end of the turn
@@ -196,18 +258,23 @@ export function onRequest(body, ctx) {
       turn.failed = null
     } else if (turn && !resumed && opensTurn(body, ctx.protocol) && !turn.nested) {
       turn.start = t // a new message from the user starts the turn over
+      restarted = true
       // an agent whose report was interim may never notify again (a dev
       // server): the user has seen the report and moved on, so it holds no
       // later turn
       for (const [k, v] of turn.background) if (v.interim) turn.background.delete(k)
     } else if (!turn) {
       const nested = subagent(body, ctx.protocol) || parentActive(base, t)
-      turn = { key, base, start: t, seen: t, agent: ctx.agent ?? "", model: ctx.model ?? body?.model ?? "", cwd: ctx.cwd ?? "", busy: 0, waiting: false, nested, failed: null, background: new Map(), compactedAt: 0 }
+      turn = {
+        key, base, start: t, seen: t, agent, model: ctx.model ?? body?.model ?? "", cwd: ctx.cwd ?? "", via: viaOf(ctx), query: "",
+        busy: 0, waiting: false, nested, failed: null, background: new Map(), compactedAt: 0, lastTool: null, heartbeat: null, paused: false,
+      }
       turns.set(key, turn)
-      if (!nested) latest.set(base, key)
+      if (!nested) { latest.set(base, key); opened = true }
       prune(t)
     }
     const bg = background(body, ctx.protocol)
+    if (restarted || bg.launched.length || bg.stopped.length || bg.interim.length) turn.paused = false
     for (const id of bg.launched) {
       const agent = bg.agents[id] ?? ""
       // an agent runs once at a time: a SendMessage that resumes it replaces
@@ -226,6 +293,25 @@ export function onRequest(body, ctx) {
     turn.busy++
     turn.seen = t
     if (ctx.state) ctx.state.notify = { turn }
+    // the status screen: a new turn (or the user's new message) starts the
+    // conversation's events; a request carrying a tool result means the tool
+    // is done and the model is thinking again
+    if (screen && !turn.nested) {
+      const q = typeof ctx.query === "string" ? ctx.query.trim() : ""
+      if (opened || restarted) {
+        turn.query = q
+        turn.lastTool = null
+        screenStart(o, screen, turn)
+      } else if (q && !resumed) {
+        turn.query = q
+      }
+      if (!opened && !restarted && turn.lastTool) {
+        const lt = turn.lastTool
+        turn.lastTool = null
+        screenResume(o, screen, turn, lt.names.join(" + "), t - lt.at)
+      }
+      beat(o, screen, turn)
+    }
   } catch {}
   return undefined
 }
@@ -238,23 +324,50 @@ export function onResponse(reply, ctx) {
     turn.seen = now()
     const key = turn.key
     if (turns.get(key) !== turn) return
+    const o = options(ctx.options)
+    const screen = screenChannel(o)
     const failed = ctx.success === false
     const end = failed ? { done: true, text: "" } : ending(reply, ctx.protocol)
-    if (!end.done) { turn.waiting = true; return }
+    if (!end.done) {
+      turn.waiting = true
+      if (screen && !turn.nested && !failed) {
+        const calls = toolCalls(reply, ctx.protocol)
+        if (calls.length) {
+          turn.lastTool = { names: calls.map((c) => c.name || "tool"), at: now() }
+          screenTool(o, screen, turn, calls)
+        }
+      }
+      return
+    }
     // Claude Code's background agents are still at work: the main
     // conversation will be resumed when they stop, and that is the end
-    if (!failed && turn.background.size > 0) return
-    const o = options(ctx.options)
+    if (!failed && turn.background.size > 0) {
+      if (screen && !turn.nested && !turn.paused) {
+        turn.paused = true
+        screenWaiting(o, screen, turn)
+      }
+      return
+    }
     if (turn.nested || (failed && !o.errors)) { forget(key); return }
     const model = ctx.model ?? turn.model
-    if (!failed) { forget(key); notify(key, { ...turn, model }, now(), true, end.text, o); return }
+    if (!failed) {
+      forget(key)
+      const snap = { ...turn, model }
+      const t = now()
+      notify(key, snap, t, true, end.text, o)
+      screenEnd(o, screen, snap, t, true, end.text)
+      return
+    }
     // agents retry 429s and 5xx on their own, and Esc arrives as a failure
     // too: hold the push, and drop it if the conversation goes on
     const at = now()
+    stopBeat(turn)
     const timer = later(() => {
       if (turns.get(turn.key) !== turn || turn.failed?.timer !== timer) return
       turns.delete(turn.key)
-      notify(turn.key, { ...turn, model }, at, false, "", o)
+      const snap = { ...turn, model }
+      notify(turn.key, snap, at, false, "", o)
+      screenEnd(o, screen, snap, at, false, "")
     }, o.failureHoldSeconds * 1000)
     turn.failed = { at, timer }
   } catch {}
@@ -295,8 +408,8 @@ export function signInMessage(ev, o) {
   }
 }
 
-function dispatch(o, m) {
-  const job = Promise.all(o.channels.map((c) => send(c, m)))
+function dispatch(o, m, channels = o.channels) {
+  const job = Promise.all(channels.map((c) => send(c, m)))
     .catch(() => {})
     .finally(() => pending.delete(job))
   pending.add(job)
@@ -311,6 +424,101 @@ function notify(key, turn, t, ok, text, o) {
   dispatch(o, m)
 }
 
+// ---- the status screen: every step of a running turn, on one ntfy topic.
+// Not gated by minMinutes or the cooldown (those are for the push that closes
+// a turn); a failure still waits out failureHoldSeconds, since agents retry.
+function screenSend(o, ch, m) {
+  dispatch(o, m, [ch])
+}
+
+function screenStart(o, ch, turn) {
+  const w = words[o.lang]
+  const project = projectOf(turn)
+  const lines = []
+  if (turn.model) lines.push(`${w.model}: ${turn.model}`)
+  if (turn.via) lines.push(`${w.via}: ${turn.via}`)
+  const q = o.screen.showQuery ? oneLine(turn.query, 400) : ""
+  if (q) { if (lines.length) lines.push(""); lines.push(q) }
+  screenSend(o, ch, {
+    title: `▶ ${agentLabel(turn.agent)}${project ? ` · ${project}` : ""}`, body: lines.join("\n"), ok: true, priority: 2, tags: ["arrow_forward"],
+    event: { kind: "start", agent: turn.agent, model: turn.model, project, ...(turn.via ? { via: turn.via } : {}) },
+  })
+}
+
+function screenTool(o, ch, turn, calls) {
+  const distinct = [...new Set(calls.map((c) => c.name || "tool"))]
+  const title = `🔧 ${distinct.join(" + ")}${calls.length > distinct.length ? ` ×${calls.length}` : ""}`
+  const lines = []
+  if (o.screen.showInputs) {
+    for (const c of calls) {
+      const brief = toolBrief(c.name, c.input, 160)
+      if (brief) lines.push(distinct.length > 1 ? `${c.name || "tool"}: ${brief}` : brief)
+    }
+  }
+  screenSend(o, ch, {
+    title, body: lines.join("\n"), ok: true, priority: 2, tags: ["wrench"],
+    event: { kind: "tool", agent: turn.agent, tools: distinct, count: calls.length, project: projectOf(turn) },
+  })
+}
+
+function screenResume(o, ch, turn, label, elapsed) {
+  const w = words[o.lang]
+  const ms = Math.max(0, elapsed)
+  screenSend(o, ch, {
+    title: `💭 ${w.thinking}`, body: label ? `${label} · ${duration(ms, w)}` : "", ok: true, priority: 2, tags: ["thought_balloon"],
+    event: { kind: "resume", agent: turn.agent, tool: label, seconds: Math.round(ms / 1000), project: projectOf(turn) },
+  })
+}
+
+function screenWaiting(o, ch, turn) {
+  const w = words[o.lang]
+  screenSend(o, ch, {
+    title: `⏳ ${w.waiting}`, body: `${w.background}: ${turn.background.size}`, ok: true, priority: 2, tags: ["hourglass_flowing_sand"],
+    event: { kind: "waiting", agent: turn.agent, background: turn.background.size, project: projectOf(turn) },
+  })
+}
+
+function screenHeartbeat(o, ch, turn, t) {
+  const w = words[o.lang]
+  const elapsed = Math.max(0, t - turn.start)
+  const state = turn.lastTool ? `${w.tool}: ${turn.lastTool.names.join(" + ")}` : turn.waiting ? w.waiting : w.thinking
+  const lines = [state]
+  if (turn.model) lines.push(`${w.model}: ${turn.model}`)
+  const q = o.screen.showQuery ? oneLine(turn.query, 200) : ""
+  if (q) lines.push("", q)
+  screenSend(o, ch, {
+    title: `⏱ ${w.running} · ${duration(elapsed, w)}`, body: lines.join("\n"), ok: true, priority: 2, tags: ["stopwatch"],
+    event: { kind: "heartbeat", agent: turn.agent, model: turn.model, project: projectOf(turn), seconds: Math.round(elapsed / 1000) },
+  })
+}
+
+function screenEnd(o, ch, turn, t, ok, text) {
+  if (!ch) return
+  const m = message(turn, t - turn.start, ok, text, o)
+  m.priority = ok ? 3 : 4
+  m.tags = ok ? ["white_check_mark"] : ["x"]
+  if (turn.via) m.event = { ...m.event, via: turn.via }
+  dispatch(o, m, [ch])
+}
+
+// the status screen's heartbeat: a timer while a top-level turn runs, re-armed
+// on every request of it (a quiet turn beats; one still sending requests is
+// already showing its steps). Never for a nested subagent.
+function beat(o, ch, turn) {
+  stopBeat(turn)
+  const every = (o.screen?.heartbeatSeconds ?? 0) * 1000
+  if (!ch || every <= 0) return
+  const arm = () => {
+    turn.heartbeat = later(() => {
+      turn.heartbeat = null
+      if (turns.get(turn.key) !== turn || turn.failed) return
+      screenHeartbeat(o, ch, turn, now())
+      arm()
+    }, every)
+  }
+  arm()
+}
+
 export function duration(ms, w) {
   const s = Math.round(ms / 1000)
   if (s < 60) return `${s} ${w.s}`
@@ -322,8 +530,8 @@ export function duration(ms, w) {
 
 export function message(turn, ms, ok, text, o) {
   const w = words[o.lang]
-  const agent = names[turn.agent] ?? (turn.agent ? turn.agent[0].toUpperCase() + turn.agent.slice(1) : "Agent")
-  const project = turn.cwd ? turn.cwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop() : ""
+  const agent = agentLabel(turn.agent)
+  const project = projectOf(turn)
   const title = `${ok ? "✅" : "❌"} ${agent} ${ok ? w.done : w.failed}${project ? ` · ${project}` : ""}`
   const fields = [{ label: w.agent, value: agent }, { label: w.took, value: duration(ms, w) }]
   if (turn.model) fields.push({ label: w.model, value: turn.model })

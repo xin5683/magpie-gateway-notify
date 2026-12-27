@@ -8,6 +8,8 @@
   var root = document.getElementById("root")
 
   var DEFAULTS = { enabled: true, channels: [], minMinutes: 3, cooldownSeconds: 30, errors: true, agents: [], allOrigins: false, includeText: false, accounts: true, lang: "en" }
+  // the status screen's options, nested under "screen"
+  var SCREEN = { enabled: false, server: "", topic: "", token: "", heartbeatSeconds: 60, showQuery: true, showInputs: true }
   // kind -> { name, fields: [key, label, kind, required] }
   var KINDS = {
     ntfy: { name: "ntfy", fields: [["topic", "Topic", "text", 1], ["server", "Server", "text"], ["token", "Token", "secret"], ["priority", "Priority", "number"]] },
@@ -40,6 +42,8 @@
     var r = Object.assign({}, DEFAULTS, o && typeof o === "object" ? o : {})
     r.channels = (Array.isArray(r.channels) ? r.channels : r.channels ? [r.channels] : []).filter(function (c) { return c && typeof c === "object" }).map(function (c) { return Object.assign({}, c) })
     r.agents = Array.isArray(r.agents) ? r.agents.map(String) : typeof r.agents === "string" && r.agents ? r.agents.split(",").map(function (s) { return s.trim() }).filter(Boolean) : []
+    r.screen = Object.assign({}, SCREEN, r.screen && typeof r.screen === "object" ? r.screen : {})
+    r.screen.heartbeatSeconds = Number(r.screen.heartbeatSeconds) || 0
     return r
   }
   function change() { note = ["", false]; renderBar() }
@@ -88,18 +92,33 @@
   document.addEventListener("click", function () { if (openMenu) openMenu() })
   document.addEventListener("keydown", function (e) { if (e.key === "Escape" && openMenu) openMenu() })
 
-  function numberRow(label, key) {
+  function numberRow(label, key, obj) {
+    var o = obj || draft
     var row = el("div", "row")
     var l = el("label", "", t(label))
     var i = el("input")
-    i.type = "number"; i.min = "0"; i.value = String(draft[key])
-    i.addEventListener("input", function () { draft[key] = Math.max(0, Number(i.value) || 0); change() })
+    i.type = "number"; i.min = "0"; i.value = String(o[key])
+    i.addEventListener("input", function () { o[key] = Math.max(0, Number(i.value) || 0); change() })
     row.append(l, i)
     return row
   }
-  function switchRow(label, key) {
+  function switchRow(label, key, obj) {
+    var o = obj || draft
     var row = el("div", "row")
-    row.append(el("span", "name", t(label)), toggle(draft[key] !== false && !!draft[key], t(label), function (v) { draft[key] = v; change() }))
+    row.append(el("span", "name", t(label)), toggle(o[key] !== false && !!o[key], t(label), function (v) { o[key] = v; change() }))
+    return row
+  }
+  function textRow(label, key, obj, placeholder, secret) {
+    var row = el("div", "row")
+    var l = el("label", "", t(label))
+    var i = el("input")
+    i.type = secret ? "password" : "text"
+    i.autocomplete = "off"
+    i.spellcheck = false
+    if (placeholder) i.placeholder = placeholder
+    i.value = obj[key] == null ? "" : String(obj[key])
+    i.addEventListener("input", function () { obj[key] = i.value.trim(); change() })
+    row.append(l, i)
     return row
   }
 
@@ -212,6 +231,19 @@
     box.appendChild(lr)
     w.appendChild(box)
     root.appendChild(w)
+
+    var sc = el("section")
+    sc.appendChild(el("div", "head")).appendChild(el("h2", "", t("Status screen (ntfy)")))
+    var sb = el("div", "box")
+    sb.appendChild(switchRow("Status screen on", "enabled", draft.screen))
+    sb.appendChild(textRow("Server", "server", draft.screen, "https://ntfy.sh"))
+    sb.appendChild(textRow("Topic", "topic", draft.screen))
+    sb.appendChild(textRow("Token", "token", draft.screen, "", true))
+    sb.appendChild(numberRow("Heartbeat every (seconds, 0 off)", "heartbeatSeconds", draft.screen))
+    sb.appendChild(switchRow("Show what was asked", "showQuery", draft.screen))
+    sb.appendChild(switchRow("Show tool inputs", "showInputs", draft.screen))
+    sc.appendChild(sb)
+    root.appendChild(sc)
 
     root.appendChild(bar)
     renderBar()

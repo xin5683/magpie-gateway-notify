@@ -315,6 +315,86 @@ export function background(body, protocol) {
   return { launched, stopped: [...new Set(stopped)], interim: [...new Set(interim)], agents }
 }
 
+// toolCalls: the tools a reply asks to run, in the order it asks for them:
+// [{ name, input }], input the arguments object ({} when they can't be
+// read). Empty when the reply asks for none. A tool result going back is a
+// request, not a reply, so nothing here reads one.
+export function toolCalls(reply, protocol) {
+  if (!isObj(reply) || reply.error) return []
+  const args = (v) => {
+    if (isObj(v)) return v
+    if (typeof v === "string") { try { const o = JSON.parse(v); return isObj(o) ? o : {} } catch { return {} } }
+    return {}
+  }
+  switch (protocol) {
+    case "responses": {
+      if (!Array.isArray(reply.output)) return []
+      const out = []
+      for (const i of reply.output) {
+        if (!isObj(i) || typeof i.type !== "string") continue
+        if (i.type === "function_call") out.push({ name: String(i.name ?? ""), input: args(i.arguments) })
+        else if (i.type === "custom_tool_call") out.push({ name: String(i.name ?? ""), input: typeof i.input === "string" ? { input: i.input } : args(i.input) })
+        else if (i.type === "local_shell_call") { const a = isObj(i.action) ? i.action : {}; out.push({ name: "shell", input: { command: Array.isArray(a.command) ? a.command.join(" ") : a.command ?? i.command ?? "" } }) }
+        else if (i.type.endsWith("_call")) out.push({ name: String(i.name ?? i.type.slice(0, -5)), input: args(i.arguments ?? i.input ?? i.action) })
+      }
+      return out
+    }
+    case "anthropic": {
+      const parts = Array.isArray(reply.content) ? reply.content : []
+      return parts.filter((p) => isObj(p) && (p.type === "tool_use" || p.type === "server_tool_use")).map((p) => ({ name: String(p.name ?? ""), input: args(p.input) }))
+    }
+    case "gemini": {
+      const c = Array.isArray(reply.candidates) ? reply.candidates[0] : undefined
+      const parts = Array.isArray(c?.content?.parts) ? c.content.parts : []
+      return parts.filter((p) => isObj(p) && isObj(p.functionCall)).map((p) => ({ name: String(p.functionCall.name ?? ""), input: args(p.functionCall.args) }))
+    }
+    default: { // chat
+      const choice = Array.isArray(reply.choices) ? reply.choices[0] : undefined
+      const m = isObj(choice?.message) ? choice.message : {}
+      const out = []
+      if (Array.isArray(m.tool_calls)) for (const tc of m.tool_calls) {
+        if (!isObj(tc)) continue
+        const fn = isObj(tc.function) ? tc.function : tc
+        out.push({ name: String(fn.name ?? ""), input: args(fn.arguments ?? fn.input) })
+      }
+      if (isObj(m.function_call)) out.push({ name: String(m.function_call.name ?? ""), input: args(m.function_call.arguments) })
+      return out
+    }
+  }
+}
+
+// toolBrief: one line of what a tool call is about, for a status screen:
+// the command of a Bash call, the file of a Read, the pattern of a Grep,
+// the description of an Agent; any other tool its first telling string
+// field, else its arguments as JSON. Cut to max characters (… at the end).
+// "" for a call that says nothing (an empty argument object).
+export function toolBrief(name, input, max = 120) {
+  const o = isObj(input) ? input : {}
+  const str = (k) => {
+    const v = o[k]
+    if (typeof v === "string") return v.trim()
+    if (Array.isArray(v) && v.length && v.every((x) => typeof x === "string")) return v.join(" ").trim()
+    return ""
+  }
+  const pick = (...keys) => { for (const k of keys) { const s = str(k); if (s) return s } return "" }
+  let s = ""
+  switch (String(name ?? "").toLowerCase()) {
+    case "bash": case "shell": case "local_shell": s = pick("command"); break
+    case "read": case "write": case "edit": case "multiedit": case "notebookedit": case "notebookread": s = pick("file_path", "notebook_path", "path"); break
+    case "glob": case "grep": s = pick("pattern"); break
+    case "webfetch": s = pick("url"); break
+    case "websearch": s = pick("query"); break
+    case "task": case "agent": s = pick("description"); break
+    case "skill": s = pick("skill", "name"); break
+    case "sendmessage": s = pick("to", "summary"); break
+  }
+  if (!s) s = pick("command", "file_path", "notebook_path", "path", "pattern", "url", "query", "description", "prompt", "skill", "to", "name", "text")
+  if (!s) { try { const j = JSON.stringify(o); s = j === "{}" ? "" : j } catch { s = "" } }
+  s = s.replace(/\s+/g, " ").trim()
+  if (max > 0 && s.length > max) s = `${s.slice(0, max - 1)}…`
+  return s
+}
+
 // subagent: the request says itself that a subagent sends it. Codex marks
 // the threads it starts in client_metadata: x-openai-subagent names the kind
 // (collab_spawn for spawn_agent, memory_consolidation, compact, review) and

@@ -5,8 +5,9 @@ import { afterEach, beforeEach, expect, test } from "bun:test"
 import { createHmac } from "node:crypto"
 import { readFileSync, readdirSync } from "node:fs"
 import { onRequest, onResponse, onSignIn, signInMessage, reset, settled, options, duration, message } from "./notify.hooks.mjs"
-import { opensTurn, ending, hasTools, firstWords, compacting, continued, notificationOnly, background, subagent, progressSummary, recap } from "./turn.mjs"
+import { opensTurn, ending, hasTools, firstWords, compacting, continued, notificationOnly, background, subagent, progressSummary, recap, toolCalls, toolBrief } from "./turn.mjs"
 import { send, usable } from "./channels.mjs"
+import { parseArgs, formatMessage } from "./screen.mjs"
 
 const realFetch = globalThis.fetch
 let calls = []
@@ -1187,6 +1188,9 @@ test("the page is declared and shipped", () => {
 test("every module the hooks import is shipped", () => {
   const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"))
   for (const f of ["notify.hooks.mjs", "turn.mjs", "channels.mjs", "feishu.mjs"]) expect(pkg.files).toContain(f)
+  // the status screen's terminal viewer ships with the package too
+  expect(pkg.files).toContain("screen.mjs")
+  expect(readdirSync(new URL("./", import.meta.url))).toContain("screen.mjs")
 })
 
 // ---- claude 2.1.330: progress summaries written from short notes ----
@@ -1227,4 +1231,253 @@ test("captured 2.1.330: a long background agent run with summaries between its r
     const got = await steps([[0, F(1)], [0, F(2)], [0, F(3)], [0.5, F(4)], [0.5, F(5)], [0.5, F(6)], [16, F(5)], [20, F(6)], [20, F(7)], [0, F(8)]].map(([g, n]) => [g, c330(n)]))
     expect(got).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
   }
+})
+
+// ---- the status screen: every step of a running turn on an ntfy topic ----
+const SCR = "http://192.168.31.36:18080"
+const scrOpts = (extra = {}) => ({ channels: [], screen: { enabled: true, server: SCR, topic: "magpie-claude-status", heartbeatSeconds: 0, ...extra } })
+const scrCalls = () => calls.map((c) => JSON.parse(c.body))
+const aBash = { type: "message", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "npm test" } }] }
+const aReadUse = { type: "message", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "t2", name: "Read", input: { file_path: "/home/ted/code/magpie-plugins/turn.mjs" } }] }
+
+test("toolCalls reads the tools each API's reply asks for", () => {
+  expect(toolCalls(aBash, "anthropic")).toEqual([{ name: "Bash", input: { command: "npm test" } }])
+  expect(toolCalls(aFinal, "anthropic")).toEqual([])
+  expect(toolCalls({ type: "message", content: [{ type: "server_tool_use", name: "web_search", input: { query: "x" } }] }, "anthropic")).toEqual([{ name: "web_search", input: { query: "x" } }])
+  expect(toolCalls({ status: "completed", output: [{ type: "function_call", name: "shell", arguments: "{\"command\":[\"ls\",\"-la\"]}" }, { type: "message" }] }, "responses")).toEqual([{ name: "shell", input: { command: ["ls", "-la"] } }])
+  expect(toolCalls({ output: [{ type: "local_shell_call", action: { type: "exec", command: ["ls", "-la"] } }] }, "responses")).toEqual([{ name: "shell", input: { command: "ls -la" } }])
+  expect(toolCalls({ choices: [{ message: { tool_calls: [{ function: { name: "read", arguments: "{\"path\":\"a.txt\"}" } }] } }] }, "chat")).toEqual([{ name: "read", input: { path: "a.txt" } }])
+  expect(toolCalls({ choices: [{ message: { function_call: { name: "f", arguments: "not json" } } }] }, "chat")).toEqual([{ name: "f", input: {} }])
+  expect(toolCalls({ candidates: [{ content: { parts: [{ functionCall: { name: "g", args: { q: 1 } } }] } }] }, "gemini")).toEqual([{ name: "g", input: { q: 1 } }])
+  expect(toolCalls({ error: { message: "x" } }, "anthropic")).toEqual([])
+  expect(toolCalls(null, "anthropic")).toEqual([])
+})
+
+test("toolBrief names what a tool call is about, on one line", () => {
+  expect(toolBrief("Bash", { command: "npm test", description: "run tests" })).toBe("npm test")
+  expect(toolBrief("Bash", { command: "a\n  b   c" })).toBe("a b c")
+  expect(toolBrief("Read", { file_path: "/a/b.txt", offset: 1 })).toBe("/a/b.txt")
+  expect(toolBrief("Edit", { file_path: "x.js", old_string: "a", new_string: "b" })).toBe("x.js")
+  expect(toolBrief("NotebookEdit", { notebook_path: "n.ipynb" })).toBe("n.ipynb")
+  expect(toolBrief("Grep", { pattern: "TODO", path: "src" })).toBe("TODO")
+  expect(toolBrief("Glob", { pattern: "**/*.mjs" })).toBe("**/*.mjs")
+  expect(toolBrief("WebFetch", { url: "https://x.y", prompt: "sum" })).toBe("https://x.y")
+  expect(toolBrief("WebSearch", { query: "magpie hooks" })).toBe("magpie hooks")
+  expect(toolBrief("Agent", { description: "find bugs", prompt: "look" })).toBe("find bugs")
+  expect(toolBrief("Task", { description: "research" })).toBe("research")
+  expect(toolBrief("mcp__x__thing", { alpha: 1, beta: "two" })).toBe("{\"alpha\":1,\"beta\":\"two\"}")
+  expect(toolBrief("Bash", { command: "x".repeat(50) }, 10)).toBe("xxxxxxxxx…")
+  expect(toolBrief("Bash", {})).toBe("")
+})
+
+test("status screen: off by default; no topic, no screen; the top switch turns it off", async () => {
+  const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"))
+  expect(options(pkg.magpie.options).screen).toEqual({ enabled: false, server: "", topic: "", token: "", heartbeatSeconds: 60, showQuery: true, showInputs: true })
+  const c = ctx("anthropic", { options: { channels: [], screen: { enabled: true, topic: "" } } })
+  onRequest(aUser, c)
+  expect(c.state.notify).toBeUndefined()
+  await exchange("anthropic", aUser, aFinal, { options: { channels: [], enabled: false, screen: { enabled: true, topic: "t" } } })
+  expect(calls).toHaveLength(0)
+})
+
+test("status screen: start, tool, resume, tool, resume, done on the topic", async () => {
+  const o = scrOpts()
+  await exchange("anthropic", aUser, aBash, { options: o, query: "fix the test in turn.mjs" })
+  let b = scrCalls()
+  expect(calls[0].url).toBe(SCR)
+  expect(b[0]).toMatchObject({ topic: "magpie-claude-status", title: "▶ Claude Code · magpie-plugins", priority: 2, tags: ["arrow_forward"] })
+  expect(b[0].message).toBe("Model: claude-opus\n\nfix the test in turn.mjs")
+  expect(b[1]).toMatchObject({ topic: "magpie-claude-status", title: "🔧 Bash", message: "npm test", priority: 2, tags: ["wrench"] })
+  clock += 4_000
+  await exchange("anthropic", aResult, aReadUse, { options: o })
+  b = scrCalls()
+  expect(b[2]).toMatchObject({ title: "💭 thinking", message: "Bash · 4 s", tags: ["thought_balloon"] })
+  expect(b[3]).toMatchObject({ title: "🔧 Read", message: "/home/ted/code/magpie-plugins/turn.mjs", tags: ["wrench"] })
+  clock += 2_000
+  await exchange("anthropic", aResult, aFinal, { options: o })
+  b = scrCalls()
+  expect(b[4]).toMatchObject({ title: "💭 thinking", message: "Read · 2 s" })
+  expect(b[5].title).toBe("✅ Claude Code done · magpie-plugins")
+  expect(b[5].message).toContain("took 6 s")
+  expect(b[5]).toMatchObject({ topic: "magpie-claude-status", priority: 3, tags: ["white_check_mark"] })
+  expect(calls.every((c) => c.url === SCR)).toBe(true)
+  expect(b).toHaveLength(6) // a 6 s turn: the closing push is gated by minMinutes, the screen is not
+})
+
+test("status screen: several tools in one reply, and same-name calls, in one event", async () => {
+  const o = scrOpts()
+  const multi = { type: "message", role: "assistant", stop_reason: "tool_use", content: [
+    { type: "tool_use", id: "t1", name: "Bash", input: { command: "ls" } },
+    { type: "tool_use", id: "t2", name: "Bash", input: { command: "pwd" } },
+    { type: "tool_use", id: "t3", name: "Read", input: { file_path: "a.txt" } },
+  ] }
+  await exchange("anthropic", aUser, multi, { options: o, query: "look around" })
+  clock += 3_000
+  await exchange("anthropic", aResult, aFinal, { options: o })
+  const b = scrCalls()
+  expect(b[1].title).toBe("🔧 Bash + Read ×3")
+  expect(b[1].message).toBe("Bash: ls\nBash: pwd\nRead: a.txt")
+  expect(b[2].message).toBe("Bash + Bash + Read · 3 s")
+  // two calls of the same tool
+  reset(() => clock, fakeTimers); calls = []
+  const two = { ...multi, content: [multi.content[0], multi.content[1]] }
+  await exchange("anthropic", aUser, two, { options: o, query: "look around" })
+  expect(scrCalls()[1].title).toBe("🔧 Bash ×2")
+  expect(scrCalls()[1].message).toBe("ls\npwd")
+})
+
+test("status screen: showQuery and showInputs off keep words and tool inputs out", async () => {
+  const o = scrOpts({ showQuery: false, showInputs: false })
+  await exchange("anthropic", aUser, aBash, { options: o, query: "secret question" })
+  const b = scrCalls()
+  expect(b[0].message).not.toContain("secret question")
+  expect(b[0].message).toBe("Model: claude-opus")
+  expect(b[1]).toMatchObject({ title: "🔧 Bash", message: "" })
+})
+
+test("status screen: server falls back to the first ntfy channel's, then ntfy.sh; token and lang are used", async () => {
+  // a usable ntfy channel with a server: the screen posts there, its own topic
+  await exchange("anthropic", aUser, aFinal, { options: { channels: [{ type: "ntfy", topic: "chan", server: "https://ntfy.example.com/" }], screen: { enabled: true, topic: "scr", heartbeatSeconds: 0 } }, query: "hi" })
+  expect(calls.map((c) => c.url)).toEqual(["https://ntfy.example.com", "https://ntfy.example.com"])
+  expect(scrCalls().map((m) => m.topic)).toEqual(["scr", "scr"])
+  // no channel: ntfy.sh; the screen's own token signs it
+  reset(() => clock, fakeTimers); calls = []
+  await exchange("anthropic", aUser, aFinal, { options: { channels: [], screen: { enabled: true, topic: "scr", token: "tk", heartbeatSeconds: 0, server: "http://n:1" } }, query: "hi" })
+  expect(calls[0].url).toBe("http://n:1")
+  expect(calls[0].init.headers.authorization).toBe("Bearer tk")
+  reset(() => clock, fakeTimers); calls = []
+  await exchange("anthropic", aUser, aFinal, { options: { channels: [], screen: { enabled: true, topic: "scr", heartbeatSeconds: 0 } }, query: "hi" })
+  expect(calls[0].url).toBe("https://ntfy.sh")
+  // lang zh: the screen's own words
+  reset(() => clock, fakeTimers); calls = []
+  await exchange("anthropic", aUser, aBash, { options: scrOpts({}), query: "修一下测试" })
+  await exchange("anthropic", aResult, aFinal, { options: { ...scrOpts({}), lang: "zh" } })
+  expect(scrCalls().map((m) => m.title)).toEqual(["▶ Claude Code · magpie-plugins", "🔧 Bash", "💭 继续思考", "✅ Claude Code 完成 · magpie-plugins"])
+  expect(scrCalls()[2].message).toBe("Bash · 0 秒")
+})
+
+test("status screen and channels: the closing push still goes to the channels only", async () => {
+  const o = { minMinutes: 0, channels: [ntfy], screen: { enabled: true, topic: "scr", server: SCR, heartbeatSeconds: 0 } }
+  await exchange("anthropic", aUser, aFinal, { options: o, query: "hi" })
+  expect(scrCalls().map((m) => m.topic)).toEqual(["scr", "t-123", "scr"]) // start, the push, the screen's done
+  expect(JSON.parse(calls[1].body).title).toBe("✅ Claude Code done · magpie-plugins")
+})
+
+test("status screen: heartbeat every N seconds while the turn is quiet, stopped when it ends", async () => {
+  const o = scrOpts({ heartbeatSeconds: 30 })
+  await exchange("anthropic", aUser, aBash, { options: o, query: "fix the test" })
+  expect(calls).toHaveLength(2) // start + tool
+  await wait(29_000)
+  expect(calls).toHaveLength(2)
+  await wait(1_000)
+  expect(calls).toHaveLength(3)
+  const beat = scrCalls()[2]
+  expect(beat.tags).toEqual(["stopwatch"])
+  expect(beat.title).toContain("running · 30 s")
+  expect(beat.message).toContain("Tool: Bash")
+  expect(beat.message).toContain("fix the test")
+  await wait(30_000)
+  expect(calls).toHaveLength(4)
+  expect(scrCalls()[3].title).toContain("running · 1 min")
+  // the turn ends: the heartbeat stops with it
+  await exchange("anthropic", aResult, aFinal, { options: o })
+  const n = calls.length
+  expect(n).toBe(6) // resume + done
+  await wait(120_000)
+  expect(calls).toHaveLength(n)
+})
+
+test("status screen: a failure stops the heartbeat, holds, then sends failed", async () => {
+  const o = scrOpts({ heartbeatSeconds: 30 })
+  await exchange("anthropic", aUser, aBash, { options: o, query: "fix the test" })
+  expect(calls).toHaveLength(2)
+  clock += 60_000
+  await exchange("anthropic", aResult, null, { options: o, success: false })
+  const n = calls.length // the resume, then the failure held
+  await wait(59_000)
+  expect(calls).toHaveLength(n)
+  await wait(1_000)
+  expect(calls).toHaveLength(n + 1)
+  const failed = scrCalls().at(-1)
+  expect(failed.title).toBe("❌ Claude Code failed · magpie-plugins")
+  expect(failed.message).toContain("took 1 min")
+  expect(failed).toMatchObject({ priority: 4, tags: ["x"] })
+  await wait(120_000)
+  expect(calls).toHaveLength(n + 1)
+})
+
+test("status screen on a gateway: caller.agent and caller.via, allOrigins, agents match the caller", async () => {
+  const gw = { origin: "gateway-key", agent: "magpie", caller: { agent: "claude", name: "Claude Code", via: ["xinhe-pc", "study-pc"] } }
+  const gwOpts = (extra = {}) => ({ ...scrOpts(), allOrigins: true, ...extra })
+  await exchange("anthropic", aUser, aBash, { ...gw, options: gwOpts(), query: "fix the test" })
+  const b = scrCalls()
+  expect(b[0].title).toBe("▶ Claude Code · magpie-plugins")
+  expect(b[0].message).toBe("Model: claude-opus\nFrom: xinhe-pc → study-pc\n\nfix the test")
+  expect(b[1]).toMatchObject({ title: "🔧 Bash", message: "npm test" })
+  // allOrigins off: a gateway-key request is left alone
+  calls = []
+  await exchange("anthropic", aUser, aFinal, { ...gw, session: "s-x", options: scrOpts() })
+  expect(calls).toHaveLength(0)
+  // the agents list matches the caller's agent, not the relaying "magpie"
+  await exchange("anthropic", aUser, aFinal, { ...gw, session: "s-y", options: gwOpts({ agents: ["claude"] }) })
+  expect(calls.length).toBeGreaterThan(0)
+  expect(scrCalls().map((m) => m.title)).toEqual(["▶ Claude Code · magpie-plugins", "✅ Claude Code done · magpie-plugins"])
+  calls = []
+  await exchange("anthropic", aUser, aFinal, { ...gw, session: "s-z", options: gwOpts({ agents: ["codex"] }) })
+  expect(calls).toHaveLength(0)
+})
+
+test("status screen: waiting for background agents, once per pause", async () => {
+  const o = scrOpts()
+  await send1("agent-1-main", { options: o, query: "research the repo" })
+  minutes(1)
+  await send1("agent-3-launched", { options: o })
+  let b = scrCalls()
+  expect(b.at(-1).title).toBe("⏳ waiting for background agents")
+  expect(b.at(-1).message).toBe("background agents: 1")
+  expect(b.at(-1).tags).toEqual(["hourglass_flowing_sand"])
+  expect(b.filter((m) => m.tags?.[0] === "hourglass_flowing_sand")).toHaveLength(1)
+  // the agent's notification ends the wait; the main turn finishes
+  await send1("agent-4-notified", { options: o })
+  b = scrCalls()
+  expect(b.at(-1).title).toBe("✅ Claude Code done · magpie-plugins")
+  expect(b.at(-1).message).toContain("took 1 min")
+})
+
+test("status screen: a new message from the user mid-turn starts its events over", async () => {
+  const o = scrOpts()
+  await exchange("anthropic", aUser, aBash, { options: o, query: "first question" })
+  clock += 5_000
+  await exchange("anthropic", aUser, aBash, { options: o, query: "second question" })
+  const b = scrCalls()
+  expect(b[2].title).toBe("▶ Claude Code · magpie-plugins")
+  expect(b[2].message).toContain("second question")
+  expect(b[2].message).not.toContain("first question")
+  expect(b[3].title).toBe("🔧 Bash")
+})
+
+test("status screen: a subagent's steps never reach the screen", async () => {
+  const o = scrOpts()
+  await send1("agent-1-main", { options: o, query: "research the repo" })
+  const before = calls.length
+  const sub = fx("agent-2-subagent")
+  await exchange("anthropic", sub.body, sub.reply, { session: sub.session, options: o })
+  expect(calls).toHaveLength(before) // the subagent's own start/tool/done: nothing
+})
+
+test("screen.mjs renders ntfy messages and reads its options", () => {
+  const msg = { event: "message", time: 1700000000, title: "▶ Claude Code · proj", message: "line one\n\nline two", priority: 2, tags: ["arrow_forward"] }
+  const out = formatMessage(msg, { color: false })
+  expect(out).toMatch(/^\[\d\d:\d\d:\d\d\] • ▶ Claude Code · proj\n  line one\n\n  line two$/)
+  expect(formatMessage({ event: "keepalive" }, { color: false })).toBe("")
+  expect(formatMessage({ event: "open" }, { color: false })).toBe("")
+  expect(formatMessage({ event: "message", title: "T", message: "B", priority: 4 }, { color: false })).toMatch(/▲ T\n  B$/)
+  expect(formatMessage({ event: "message", title: "T", message: "B", priority: 5 }, { color: false })).toMatch(/‼ T\n  B$/)
+  expect(formatMessage(msg, { color: false, raw: true }).split("\n")[0]).toBe(JSON.stringify(msg))
+  expect(formatMessage(msg, { color: true })).toContain("\x1b[")
+  const o = parseArgs(["--server", "http://n:1/", "--topic", "scr", "--token", "tk", "--poll", "--raw"], {})
+  expect(o).toMatchObject({ server: "http://n:1", topic: "scr", token: "tk", poll: true, raw: true })
+  expect(parseArgs([], { NTFY_SERVER: "http://env", NTFY_TOPIC: "t", NTFY_TOKEN: "k" })).toMatchObject({ server: "http://env", topic: "t", token: "k" })
+  expect(parseArgs(["mytopic"], {}).topic).toBe("mytopic")
+  expect(() => parseArgs(["--nope"], {})).toThrow()
 })

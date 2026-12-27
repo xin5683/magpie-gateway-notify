@@ -48,9 +48,82 @@ A Claude sign-in that ends within days is pushed the same way ("sign-in ends in 
 
 The hook changes nothing in a request, and sending never holds one up: it returns at once and posts in the background, with a 10-second limit per channel.
 
+## Status screen (ntfy)
+
+Besides the push that closes a turn, the plugin can publish every step of a running turn to one ntfy topic — a live screen you can watch in the ntfy web page, the phone app, or the terminal viewer shipped as `screen.mjs`:
+
+```
+[14:02:11] • ▶ Claude Code · my-project
+          Model: rock5b/anthropic/deepseek-v4.1-flash-1214[1m]
+          From: xinhe-pc
+
+          fix the failing test in turn.mjs
+[14:02:19] • 🔧 Bash
+          npm test
+[14:02:24] • 💭 继续思考
+          Bash · 5 s
+[14:02:31] • 🔧 Read
+          /home/ted/code/my-project/turn.mjs
+[14:03:02] ● ✅ Claude Code 完成 · my-project
+          用时 51 秒
+          模型: rock5b/anthropic/deepseek-v4.1-flash-1214[1m]
+```
+
+Events (not gated by `minMinutes` or `cooldownSeconds`; those are for the closing push):
+
+| event | when | shows |
+|---|---|---|
+| start | a turn opens (your words reach the model) or you send a new message mid-turn | `▶ <agent> · <project>`, the model, where the request came from (`caller.via`), and with `showQuery` your question |
+| tool | the model's reply asks for tools | `🔧 <Tool> ×n`, and with `showInputs` each call's brief: Bash's command, Read/Write/Edit's file, Grep/Glob's pattern, WebFetch's url, WebSearch's query, Agent's description, any other tool's arguments as JSON |
+| resume | the next request carries the tool result: the tool is done and the model thinks again | `💭 thinking`, with the tool and how long it ran |
+| waiting | the reply ended, but the Claude Code background agents it launched are still running | `⏳ waiting for background agents` |
+| heartbeat | every `heartbeatSeconds` while the turn is quiet (`0` turns it off) | `⏱ running · <elapsed>`, the current step, and with `showQuery` your question |
+| done / failed | the turn ends (a failure after the `failureHoldSeconds` hold, like the push) | the same ✅/❌ message the channels get |
+
+The screen's options, nested under `screen`:
+
+```jsonc
+"screen": {
+  "enabled": false,          // on with a topic below
+  "server": "",              // default: the first ntfy channel's server, else https://ntfy.sh
+  "topic": "magpie-claude-status",
+  "token": "",               // Bearer token, if the server asks for one
+  "heartbeatSeconds": 60,    // 0 turns the heartbeat off
+  "showQuery": true,         // include your last question (ctx.query)
+  "showInputs": true         // include the brief tool inputs (file paths, commands, …)
+}
+```
+
+The screen is sent only to its own topic, never to the channels; the page's top switch (`enabled: false`) or `screen.enabled: false` turns it off. A subagent's steps are left out, like its pushes.
+
+### Terminal viewer
+
+`screen.mjs` (in this package) subscribes to the topic and prints each event; Node 18+ or Bun, no dependencies:
+
+```sh
+node screen.mjs --server http://192.168.31.36:18080 --topic magpie-claude-status
+# or: NTFY_SERVER=… NTFY_TOPIC=… NTFY_TOKEN=… node screen.mjs
+node screen.mjs --server … --topic … --poll      # print what the topic holds, then exit
+node screen.mjs --server … --topic … --raw       # also print the ntfy JSON
+```
+
+It reads ntfy's JSON stream (`GET <server>/<topic>/json`) and reconnects with a backoff from 1 s to 30 s. `--no-color` (or `NO_COLOR`) turns colors off; a pipe to a file gets plain text. The same topic shows in the ntfy web page (`<server>/<topic>`) and the phone app.
+
+### On a gateway (remote magpies)
+
+Run the plugin on the Magpie gateway the other computers forward to: requests relayed by another magpie arrive with `origin: "gateway-key"` (or `"remote"`), `agent: "magpie"`, the real client in `caller.agent` (`"claude"`) and the computers in `caller.via` (`["xinhe-pc"]`). The plugin reads the agent from `caller.agent` when present (also for `agents` and the push's agent name), shows `caller.via` as `From` in the start event, and needs `allOrigins: true` to handle those requests:
+
+```sh
+magpie plugin add github:xin5683/magpie-gateway-notify
+magpie plugin options notify '{"enabled":true,"channels":[],"allOrigins":true,"lang":"zh","screen":{"enabled":true,"server":"http://192.168.31.36:18080","topic":"magpie-claude-status","heartbeatSeconds":60,"showQuery":true,"showInputs":true}}'
+magpie plugin update        # after a new commit is pushed
+```
+
+If GitHub is slow from the gateway, `MAGPIE_MIRRORS=on MAGPIE_GITHUB_MIRROR=https://v4.gh-proxy.org` makes magpie's downloads fall back to a mirror.
+
 ## The page
 
-The plugin has a page in magpie's sidebar (Plugins group): add, edit and pause channels, set when it sends, and turn every push on or off, without editing a file. The switch at the top is the `enabled` option; the rest of the page edits the options below and saves them whole, so a field it has no box for (a webhook's `headers`, a Gotify channel's `extras`) is kept. Pushes are never sent from the page itself.
+The plugin has a page in magpie's sidebar (Plugins group): add, edit and pause channels, set when it sends, turn every push on or off, and set up the status screen (server, topic, token, heartbeat, privacy switches), without editing a file. The switch at the top is the `enabled` option; the rest of the page edits the options below and saves them whole, so a field it has no box for (a webhook's `headers`, a Gotify channel's `extras`) is kept. Pushes are never sent from the page itself. Saving restarts the plugin host (magpie does that for every options change), so open turns held in memory are forgotten.
 
 ## Options
 
@@ -78,7 +151,11 @@ The plugin has a page in magpie's sidebar (Plugins group): add, edit and pause c
   "maxTextLength": 200,
   "accounts": true,                // push an account that needs signing in again
   "accountCooldownMinutes": 60,
-  "lang": "en"                     // "en" or "zh"
+  "lang": "en",                    // "en" or "zh"
+  "screen": {                      // the status screen: every step of a running turn on an ntfy topic
+    "enabled": false, "server": "", "topic": "", "token": "",
+    "heartbeatSeconds": 60, "showQuery": true, "showInputs": true
+  }
 }
 ```
 
@@ -87,6 +164,8 @@ Optional fields are shown with their defaults where they have one. A channel mis
 ## Privacy
 
 By default a push carries the agent, the project folder's name, the model and how long the turn took — no prompt, no reply, no file contents. `includeText` adds the first `maxTextLength` characters of the model's last answer; leave it off when a channel isn't yours alone. A push goes only to the channels you list. Pick an ntfy topic nobody can guess, or use your own ntfy server with a token: anyone who knows a topic on ntfy.sh can read it.
+
+The status screen does show your words by default: `screen.showQuery` adds the user's last message (`ctx.query`) to the start and heartbeat events, and `screen.showInputs` adds the brief tool inputs (a Bash command, a file path, a search pattern). Turn both off to keep the screen to names and timings, or put the screen on a topic only you can read (your own ntfy server with a token, `screen.token`). The screen's topic is separate from the channels' topics.
 
 ## How it runs
 
