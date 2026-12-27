@@ -1713,6 +1713,11 @@ test("captured title requests: Claude Code's session-title side call is recognis
     expect(ending(f.reply, "anthropic")).toEqual({ done: true, text: "Title" })
   }
   expect(titleAsk(titleReq("继续修测试", "<current_title>\nfix tests\n</current_title>\n<taken_title>\nother\n</taken_title>\n"), "anthropic")).toBe(true)
+  // 2.1.358 may hold the ask in the system prompt and only the session in the user message
+  const sysAsk = "Keep technical terms and code identifiers in their original form.\nWrite the title in the predominant language of the session — a stray word or code token in another language doesn't change it, and neither does the English of these instructions."
+  expect(titleAsk({ model: "claude-sonnet-4-5", tools: [], system: sysAsk, messages: [{ role: "user", content: "<session>\nfix the flaky test\n</session>" }] }, "anthropic")).toBe(true)
+  expect(titleAsk({ model: "claude-sonnet-4-5", tools: [], system: [{ type: "text", text: sysAsk }], messages: [{ role: "user", content: [{ type: "text", text: "<session>\nhi\n</session>\n<current_title>\nold\n</current_title>" }] }] }, "anthropic")).toBe(true)
+  expect(titleAsk({ model: "claude-sonnet-4-5", tools: [], system: "You are a helpful assistant.", messages: [{ role: "user", content: "<session>\nhi\n</session>" }] }, "anthropic")).toBe(false)
   // not the title ask: a turn, other side calls, other protocols, tools present
   expect(titleAsk(aUser, "anthropic")).toBe(false)
   expect(titleAsk({ model: "m", messages: [{ role: "user", content: "title this" }] }, "anthropic")).toBe(false)

@@ -249,12 +249,19 @@ const TITLE_ASK = "Write the title in the predominant language of the session"
 
 // titleAsk: the request asks Claude Code's model for the session's title;
 // it neither opens nor closes a turn (it has no tools, as progressSummary
-// and recap don't)
+// and recap don't). The ask may sit in the user message (2.1.316) or in the
+// system prompt (2.1.358), so both are read: the request sizes the gateway
+// logged for 2.1.358 differ between a first title and an update, as if the
+// instructions moved between the two.
 export function titleAsk(body, protocol) {
   if (protocol !== "anthropic" || hasTools(body, protocol)) return false
   const t = firstWords(body, protocol)
-  if (!t || !/<session>[\s\S]*<\/session>/.test(t)) return false
-  return t.includes(TITLE_ASK) || /<current_title>[\s\S]*<\/current_title>/.test(t) || /<taken_title>[\s\S]*<\/taken_title>/.test(t)
+  if (!t) return false
+  const sys = body === null || typeof body !== "object" ? "" : typeof body.system === "string" ? body.system
+    : Array.isArray(body.system) ? body.system.map((p) => typeof p === "string" ? p : typeof p?.text === "string" ? p.text : "").join("\n") : ""
+  const all = sys ? `${sys}\n${t}` : t
+  if (!/<session>[\s\S]*<\/session>/.test(all)) return false
+  return all.includes(TITLE_ASK) || /<current_title>[\s\S]*<\/current_title>/.test(all) || /<taken_title>[\s\S]*<\/taken_title>/.test(all)
 }
 
 // Claude Code's background agents. The Agent tool can return at once ("Async
