@@ -1704,6 +1704,18 @@ const titleReq = (words, extra = "") => ({
   model: "claude-sonnet-4-5", stream: true, tools: [],
   messages: [{ role: "user", content: `<session>\n${words}\n</session>\n\n${extra}Keep technical terms and code identifiers in their original form.\nWrite the title in the predominant language of the session — a stray word or code token in another language doesn't change it, and neither does the English of these instructions.` }],
 })
+// captured from a real claude 2.1.358 (SDK generate_session_title control request)
+const TITLE358_SYS = "You are naming a coding session so the user can pick it out of a long list of sessions. The title is a name for what the session is about, not a sentence describing the task: a short noun phrase of two to five words, in sentence case (capitalize only the first word, plus proper nouns, acronyms, and code identifiers exactly as written).\n\nReturn JSON with a single \"title\" field. Capitalize the first letter of a new title."
+const title358Req = (session = "Reply OK test") => ({
+  model: "anthropic/deepseek-v4.1-flash-1214", stream: true, tools: [],
+  system: [
+    { type: "text", text: "x-anthropic-billing-header: cc_version=2.1.358.272; cc_entrypoint=sdk-cli;" },
+    { type: "text", text: "You are a Claude agent, built on Anthropic's Claude Agent SDK." },
+    { type: "text", text: TITLE358_SYS },
+  ],
+  messages: [{ role: "user", content: [{ type: "text", text: `<tools-used-before-summary>unreadable-tools-used-before-summary</tools-used-before-summary>\n<session>\n${session}\n</session>\n\nWrite the title in the predominant language of the session — a stray word or code token in another language doesn't change it, and neither does the English of these instructions.` }] }],
+})
+const title358Reply = (title) => titleReply(JSON.stringify({ title }))
 
 test("captured title requests: Claude Code's session-title side call is recognised", () => {
   for (const n of ["agent-queued-01", "agent-queued-05"]) {
@@ -1713,10 +1725,16 @@ test("captured title requests: Claude Code's session-title side call is recognis
     expect(ending(f.reply, "anthropic")).toEqual({ done: true, text: "Title" })
   }
   expect(titleAsk(titleReq("继续修测试", "<current_title>\nfix tests\n</current_title>\n<taken_title>\nother\n</taken_title>\n"), "anthropic")).toBe(true)
+  // the real claude 2.1.358 title request captured through the gateway
+  expect(hasTools(title358Req(), "anthropic")).toBe(false)
+  expect(titleAsk(title358Req(), "anthropic")).toBe(true)
+  expect(titleAsk(titleReq("继续修测试", "<current_title>\nfix tests\n</current_title>\n<taken_title>\nother\n</taken_title>\n"), "anthropic")).toBe(true)
   // 2.1.358 may hold the ask in the system prompt and only the session in the user message
   const sysAsk = "Keep technical terms and code identifiers in their original form.\nWrite the title in the predominant language of the session — a stray word or code token in another language doesn't change it, and neither does the English of these instructions."
   expect(titleAsk({ model: "claude-sonnet-4-5", tools: [], system: sysAsk, messages: [{ role: "user", content: "<session>\nfix the flaky test\n</session>" }] }, "anthropic")).toBe(true)
   expect(titleAsk({ model: "claude-sonnet-4-5", tools: [], system: [{ type: "text", text: sysAsk }], messages: [{ role: "user", content: [{ type: "text", text: "<session>\nhi\n</session>\n<current_title>\nold\n</current_title>" }] }] }, "anthropic")).toBe(true)
+  // the session-naming system prompt alone names the title ask
+  expect(titleAsk({ model: "claude-sonnet-4-5", tools: [], system: [{ type: "text", text: TITLE358_SYS }], messages: [{ role: "user", content: "<session>\nfix the flaky test\n</session>" }] }, "anthropic")).toBe(true)
   expect(titleAsk({ model: "claude-sonnet-4-5", tools: [], system: "You are a helpful assistant.", messages: [{ role: "user", content: "<session>\nhi\n</session>" }] }, "anthropic")).toBe(false)
   // not the title ask: a turn, other side calls, other protocols, tools present
   expect(titleAsk(aUser, "anthropic")).toBe(false)
@@ -1784,6 +1802,40 @@ test("status screen: Claude Code's automatic session title is published, then ca
   ev = payloads()
   expect(ev.slice(-2).map((e) => e.kind)).toEqual(["resume", "done"])
   expect(ev.at(-1)).toMatchObject({ kind: "done", seq: 6, turn: ev[0].turn, sessionTitle: "Queue test fix and diff" })
+})
+
+test("status screen: the real 2.1.358 title request and its JSON reply", async () => {
+  const o = scrJson()
+  const base = { session: "sess-358", cwd: "/work/ledger", options: o }
+  const cM = ctx("anthropic", { ...base, query: "Reply with the single word OK." })
+  onRequest(aUser, cM); onResponse(aFinal, cM); await settled()
+  // the side request carries the session-naming system prompt and no tools; its reply is {"title": …}
+  const cT = ctx("anthropic", base)
+  onRequest(title358Req(), cT)
+  expect(cT.state.notify).toMatchObject({ title: { base: "s:sess-358" } })
+  expect(cT.state.notify.turn).toBeUndefined()
+  onResponse(title358Reply("OK test reply"), cT)
+  await settled()
+  let ev = payloads()
+  expect(ev.map((e) => e.kind)).toEqual(["start", "done", "title"])
+  expect(ev[2]).toMatchObject({
+    kind: "title", seq: 3, turn: ev[0].turn, sessionTitle: "OK test reply",
+    title: "🏷️ OK test reply · ledger", text: "Session title: OK test reply",
+  })
+  expect(ev[2].text).not.toContain("{")
+  // a fenced JSON reply, and JSON with a word around it, give the same clean title
+  for (const [i, raw] of ['```json\n{"title":"Fenced title"}\n```', 'Here is the title: {"title": "Wrapped title"}'].entries()) {
+    const want = i === 0 ? "Fenced title" : "Wrapped title"
+    const c = ctx("anthropic", base)
+    onRequest(title358Req("next"), c); onResponse(titleReply(raw), c); await settled()
+    ev = payloads()
+    expect(ev.at(-1)).toMatchObject({ kind: "title", sessionTitle: want, previousTitle: i === 0 ? "OK test reply" : "Fenced title" })
+  }
+  // a JSON object with no title string falls back to the plain text cleaning; an empty one says nothing
+  const count = payloads().length
+  const cE = ctx("anthropic", base)
+  onRequest(title358Req("empty"), cE); onResponse(titleReply('{"title":""}'), cE); await settled()
+  expect(payloads()).toHaveLength(count)
 })
 
 test("status screen: a title replying after its turn ended goes out under that turn, and the next turn shows it", async () => {

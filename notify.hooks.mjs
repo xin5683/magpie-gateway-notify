@@ -560,8 +560,29 @@ function screenEnd(o, ch, turn, t, ok, text) {
 // later event of that session carries it as sessionTitle. A title belongs
 // to the session, not to a turn: it may reply mid-turn, after the turn
 // ended, or before the session's first turn reached the hooks.
+// claude 2.1.358 asks the model for JSON ({"title":"…"}, sometimes fenced);
+// earlier versions get a plain line. The title is taken from either.
+function titleFromJson(text) {
+  let t = text.trim()
+  const fence = t.match(/^```[\w-]*\s*([\s\S]*?)\s*```$/)
+  if (fence) t = fence[1].trim()
+  if (!t.startsWith("{") || !t.endsWith("}")) {
+    // a word or two around the object (a preamble, a trailing note)
+    const m = t.match(/\{[\s\S]*\}/)
+    if (!m) return null
+    t = m[0]
+  }
+  try {
+    const j = JSON.parse(t)
+    if (typeof j?.title === "string") return j.title
+  } catch {}
+  return null
+}
+
 function cleanTitle(raw) {
-  const s = String(raw ?? "").replace(/\r/g, "").split("\n").map((l) => l.trim()).find(Boolean) ?? ""
+  const text = String(raw ?? "").replace(/\r/g, "").trim()
+  const j = titleFromJson(text)
+  const s = j !== null ? j : (text.split("\n").map((l) => l.trim()).find(Boolean) ?? "")
   let out = s.replace(/\s+/g, " ")
   // the wrapping quotes, backticks or emphasis a model often puts around it
   for (let i = 0; i < 3; i++) {

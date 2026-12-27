@@ -244,15 +244,22 @@ export function recap(body, protocol) {
 // The claude 2.1.358 binary keeps that ask and adds <current_title> (the
 // title the session already has) and <taken_title> (another open session's
 // title) blocks and the "Keep technical terms and code identifiers in their
-// original form." line. The reply is plain text and end_turn: the title.
+// original form." line. A real 2.1.358 title request (SDK mode, the
+// generate_session_title control request) carries a system prompt that
+// begins "You are naming a coding session so the user can pick it out of a
+// long list of sessions." and ends "Return JSON with a single \"title\"
+// field."; its user message holds the session inside <session>…</session>
+// (after a <tools-used-before-summary> line) followed by the same ask; its
+// reply is a message with end_turn whose text is {"title":"…"}.
 const TITLE_ASK = "Write the title in the predominant language of the session"
+const TITLE_NAMING = "You are naming a coding session"
 
 // titleAsk: the request asks Claude Code's model for the session's title;
 // it neither opens nor closes a turn (it has no tools, as progressSummary
-// and recap don't). The ask may sit in the user message (2.1.316) or in the
-// system prompt (2.1.358), so both are read: the request sizes the gateway
-// logged for 2.1.358 differ between a first title and an update, as if the
-// instructions moved between the two.
+// and recap don't). The ask sits in the user message and, in 2.1.358, the
+// system prompt names the coding session, so both are read (the request
+// sizes the gateway logged for 2.1.358 differ between a first title and an
+// update, as if the instructions moved between the two).
 export function titleAsk(body, protocol) {
   if (protocol !== "anthropic" || hasTools(body, protocol)) return false
   const t = firstWords(body, protocol)
@@ -261,7 +268,7 @@ export function titleAsk(body, protocol) {
     : Array.isArray(body.system) ? body.system.map((p) => typeof p === "string" ? p : typeof p?.text === "string" ? p.text : "").join("\n") : ""
   const all = sys ? `${sys}\n${t}` : t
   if (!/<session>[\s\S]*<\/session>/.test(all)) return false
-  return all.includes(TITLE_ASK) || /<current_title>[\s\S]*<\/current_title>/.test(all) || /<taken_title>[\s\S]*<\/taken_title>/.test(all)
+  return all.includes(TITLE_ASK) || all.includes(TITLE_NAMING) || /<current_title>[\s\S]*<\/current_title>/.test(all) || /<taken_title>[\s\S]*<\/taken_title>/.test(all)
 }
 
 // Claude Code's background agents. The Agent tool can return at once ("Async
