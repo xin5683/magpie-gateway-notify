@@ -1193,6 +1193,25 @@ test("every module the hooks import is shipped", () => {
   expect(readdirSync(new URL("./", import.meta.url))).toContain("screen.mjs")
 })
 
+test("the status screen protocol is documented, shipped and matches the events", () => {
+  const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"))
+  for (const f of ["PROTOCOL.md", "protocol.schema.json"]) {
+    expect(pkg.files).toContain(f)
+    expect(readdirSync(new URL("./", import.meta.url))).toContain(f)
+  }
+  const schema = JSON.parse(readFileSync(new URL("./protocol.schema.json", import.meta.url), "utf8"))
+  expect(schema.$schema).toContain("2020-12")
+  expect(schema.properties.v.const).toBe(1)
+  expect(schema.properties.kind.enum).toEqual(["start", "tool", "resume", "waiting", "heartbeat", "done", "failed"])
+  expect(schema.required).toEqual(expect.arrayContaining(["v", "kind", "seq", "time", "turn", "agent", "agentName", "model", "project", "cwd", "via", "session", "title", "text"]))
+  // every kind-specific field named in the protocol has a definition
+  for (const f of ["query", "restarted", "tools", "count", "calls", "tool", "elapsedMs", "seconds", "background", "state", "ok", "excerpt"]) expect(schema.properties).toHaveProperty(f)
+  // the human doc covers every kind the schema allows
+  const doc = readFileSync(new URL("./PROTOCOL.md", import.meta.url), "utf8")
+  for (const k of schema.properties.kind.enum) expect(doc).toContain("`" + k + "`")
+  for (const f of schema.required) expect(doc).toContain("`" + f + "`")
+})
+
 // ---- claude 2.1.330: progress summaries written from short notes ----
 // 2.1.330 writes a subagent's progress label from short notes when the small
 // fast model may write it (a first-party API key) or on Bedrock / Vertex /

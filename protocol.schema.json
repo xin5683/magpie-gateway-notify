@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/xin5683/magpie-gateway-notify/blob/main/protocol.schema.json",
+  "title": "Magpie 状态屏幕事件（v1）",
+  "description": "一条状态屏幕事件，即 ntfy 信封 message 字段里的 JSON 对象（screen.format 为 \"json\" 时）。字段说明见 PROTOCOL.md。",
+  "type": "object",
+  "required": ["v", "kind", "seq", "time", "turn", "agent", "agentName", "model", "project", "cwd", "via", "session", "title", "text"],
+  "properties": {
+    "v": { "const": 1, "description": "协议版本，固定为 1" },
+    "kind": {
+      "enum": ["start", "tool", "resume", "waiting", "heartbeat", "done", "failed"],
+      "description": "事件类型"
+    },
+    "seq": { "type": "integer", "minimum": 1, "description": "回合内事件序号，同一 turn 内严格递增" },
+    "time": { "type": "integer", "description": "事件发生时间，毫秒（Unix 时间戳）" },
+    "turn": { "type": "string", "description": "回合 id；同一回合所有事件相同" },
+    "agent": { "type": "string", "description": "真实 agent 标识，如 claude / codex / gemini / opencode；未知为 \"\"" },
+    "agentName": { "type": "string", "description": "agent 展示名，如 Claude Code" },
+    "model": { "type": "string", "description": "请求携带的模型 id；没有为 \"\"" },
+    "project": { "type": "string", "description": "cwd 的最后一段目录名；没有为 \"\"" },
+    "cwd": { "type": "string", "description": "agent 的工作目录；没有为 \"\"" },
+    "via": { "type": "array", "items": { "type": "string" }, "description": "请求经过的电脑列表，agent 所在电脑在前；网关本机为 []" },
+    "session": { "type": "string", "description": "magpie 传递的会话 id；没有为 \"\"" },
+    "title": { "type": "string", "description": "可读标题，与信封 title 相同" },
+    "text": { "type": "string", "description": "可读正文（format: text 时的 message）；可能为 \"\"" },
+    "query": { "type": "string", "description": "start：用户提问（showQuery 开时，≤400 字符）；heartbeat：用户提问（showQuery 开时，≤200 字符）" },
+    "restarted": { "const": true, "description": "start 专用：用户新消息重启了仍在运行的回合（同一 turn，seq 继续）" },
+    "tools": { "type": "array", "items": { "type": "string" }, "description": "tool：去重后的工具名；resume：每次调用的工具名（重复保留）" },
+    "count": { "type": "integer", "minimum": 1, "description": "tool 专用：本次回复的工具调用总数" },
+    "calls": {
+      "type": "array",
+      "description": "tool 专用：每个工具调用一项，按顺序",
+      "items": {
+        "type": "object",
+        "required": ["name", "brief"],
+        "properties": {
+          "name": { "type": "string", "description": "工具名" },
+          "brief": { "type": "string", "description": "入参一行摘要；showInputs 关或无入参时为 \"\"" }
+        },
+        "additionalProperties": false
+      }
+    },
+    "tool": { "type": "string", "description": "resume：刚完成的工具名，以 \" + \" 连接；heartbeat：state 为 tool 时正在运行的工具名" },
+    "elapsedMs": { "type": "integer", "minimum": 0, "description": "耗时（毫秒）：resume 为工具执行耗时；heartbeat 为回合已运行时间；done/failed 为整个回合耗时" },
+    "seconds": { "type": "integer", "minimum": 0, "description": "Math.round(elapsedMs / 1000)" },
+    "background": { "type": "integer", "minimum": 1, "description": "waiting 专用：仍在运行的后台代理数量" },
+    "state": { "enum": ["tool", "waiting", "thinking"], "description": "heartbeat 专用：当前状态" },
+    "ok": { "type": "boolean", "description": "done / failed 专用：done 为 true，failed 为 false" },
+    "excerpt": { "type": "string", "description": "done / failed：最终回答摘要（includeText 开且有文本时出现）" }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "kind": { "const": "tool" } }, "required": ["kind"] },
+      "then": { "required": ["tools", "count", "calls"] }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "resume" } }, "required": ["kind"] },
+      "then": { "required": ["tool", "tools", "elapsedMs", "seconds"] }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "waiting" } }, "required": ["kind"] },
+      "then": { "required": ["background"] }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "heartbeat" } }, "required": ["kind"] },
+      "then": { "required": ["state", "elapsedMs", "seconds"] }
+    },
+    {
+      "if": { "properties": { "kind": { "enum": ["done", "failed"] } }, "required": ["kind"] },
+      "then": { "required": ["ok", "elapsedMs", "seconds"] }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "heartbeat" }, "state": { "const": "tool" } }, "required": ["kind", "state"] },
+      "then": { "required": ["tool"] }
+    }
+  ],
+  "$defs": {
+    "ntfyEnvelope": {
+      "title": "ntfy 信封（/json 流的每一行）",
+      "description": "ntfy 自己生成和转发的消息信封；订阅时 event 不为 message 的行（open、keepalive 等）必须跳过。",
+      "type": "object",
+      "required": ["id", "time", "event", "topic"],
+      "properties": {
+        "id": { "type": "string", "description": "ntfy 消息 id，唯一，去重键" },
+        "time": { "type": "integer", "description": "ntfy 接收时间，秒（Unix 时间戳）" },
+        "expires": { "type": "integer", "description": "消息从缓存清除的时间，秒" },
+        "event": { "enum": ["message", "open", "keepalive"], "description": "message 为已发布消息" },
+        "topic": { "type": "string", "description": "主题名" },
+        "title": { "type": "string", "description": "标题，与事件 title 相同" },
+        "message": { "type": "string", "description": "事件对象的 JSON 字符串（format 为 json 时）" },
+        "priority": { "type": "integer", "minimum": 1, "maximum": 5, "description": "ntfy 优先级" },
+        "tags": { "type": "array", "items": { "type": "string" }, "description": "ntfy 标签（emoji 名称）" }
+      }
+    }
+  }
+}

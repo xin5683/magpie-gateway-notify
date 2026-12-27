@@ -105,7 +105,7 @@ Every message on the topic is a structured event. The ntfy envelope is JSON as a
 {"v":1,"kind":"tool","seq":2,"time":1798337300000,"turn":"k3f9a1x2","agent":"claude","agentName":"Claude Code","model":"rock5b/anthropic/deepseek-v4.1-flash-1214[1m]","project":"my-project","cwd":"/home/ted/code/my-project","via":["xinhe-pc"],"session":"d34b8b92-…","tools":["Bash"],"count":1,"calls":[{"name":"Bash","brief":"npm test"}],"title":"🔧 Bash","text":"npm test"}
 ```
 
-Every event has: `v` (schema version, 1), `kind` (`start`, `tool`, `resume`, `waiting`, `heartbeat`, `done`, `failed`), `seq` (1, 2, … within the turn), `time` (ms since the epoch), `turn` (opaque id of the turn: the same for all its events, a new one when your next message starts the turn over), `agent` and `agentName`, `model`, `project` and `cwd`, `via` (the computers the request came through, `[]` on the gateway's own computer), `session` (the agent's session id), and the human `title` and `text` the terminal viewer shows (`text` is the `message` of `format: "text"`). Then, by kind:
+Every event has: `v` (schema version, 1), `kind` (`start`, `tool`, `resume`, `waiting`, `heartbeat`, `done`, `failed`), `seq` (1, 2, … within the turn), `time` (ms since the epoch), `turn` (opaque id of the turn: the same for all its events; a new one when the next run starts, while a new message mid-turn keeps it and sends `start` with `restarted: true`), `agent` and `agentName`, `model`, `project` and `cwd`, `via` (the computers the request came through, `[]` on the gateway's own computer), `session` (the agent's session id), and the human `title` and `text` the terminal viewer shows (`text` is the `message` of `format: "text"`). Then, by kind:
 
 | kind | own fields |
 |---|---|
@@ -124,6 +124,8 @@ node screen.mjs --server http://192.168.31.36:18080 --topic magpie-claude-status
 # or straight from ntfy
 curl -s "http://192.168.31.36:18080/magpie-claude-status/json?poll=1&since=all" | jq -c 'select(.event=="message") | .message | fromjson | select(.kind=="done")'
 ```
+
+The full wire protocol — envelope, every field of every kind, ordering and reading rules, versioning — is in [PROTOCOL.md](./PROTOCOL.md) (Chinese), with the event schema in [protocol.schema.json](./protocol.schema.json).
 
 With `format: "text"` the message is the human lines instead (what the ntfy app shows cleanly); the envelope's `title`, `priority` and `tags` are the same either way.
 

@@ -1,0 +1,262 @@
+# 状态屏幕通信协议 — v1
+
+`notify` 插件（`@magpie-community/gateway-notify`）打开状态屏幕（`screen.enabled` 且配置了 `screen.topic`）后，按本协议向 ntfy 主题发布事件。本文描述传输方式、ntfy 信封、事件对象的每个字段、各 `kind` 的字段与语义，以及消费端读取规则。事件的机器可读定义见 [`protocol.schema.json`](./protocol.schema.json)（JSON Schema 2020-12）。
+
+## 1. 传输
+
+状态屏幕就是一个 [ntfy](https://ntfy.sh) 主题：插件发布，订阅端读取。
+
+- **发布**（插件 → ntfy）：`POST <server>/`，`Content-Type: application/json`，请求体
+  `{ "topic", "title", "message", "priority", "tags" }`；配置了 `screen.token` 时带
+  `Authorization: Bearer <token>`。插件不等响应、不重试，发布失败就丢掉。
+- **订阅**（消费端 ← ntfy）：
+  - `GET <server>/<topic>/json` — 换行分隔的 JSON（NDJSON）实时流，每行一个信封（envelope）。
+  - `GET <server>/<topic>/sse` — 同样内容的 Server-Sent Events 流。
+  - `GET <server>/<topic>/json?poll=1&since=all` — 一次性拉取话题当前保留的全部消息后断开；
+    `since=<unix 秒>` 可从指定时间重放。
+- **内容**：`screen.format: "json"`（默认）时，**信封的 `message` 字段就是事件本身**（一个 JSON 对象序列化成的字符串）。ntfy 会丢弃发布体中不属于信封的自定义字段，所以结构化事件放在 `message` 里。`screen.format: "text"` 时 `message` 是给人看的纯文本，不含结构化事件；程序消费请使用默认的 `"json"`。
+- 主题内容可能包含隐私信息：`screen.showQuery` 决定是否包含你的提问，`screen.showInputs` 决定是否包含工具入参摘要。请使用自建 ntfy + `screen.token`，或一个别人猜不到的主题名。
+
+参考订阅器：`node screen.mjs --server <server> --topic <topic> --json`，每条消息打印一行 `{ id, time, topic, title, priority, tags, event }`（见 §7）。
+
+## 2. ntfy 信封（envelope）
+
+`/json` 流的每一行是一个 ntfy 信封。`event` 不为 `"message"` 的行（`"open"`、`"keepalive"` 等）是流控制事件，没有事件数据，必须跳过。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `id` | string | ntfy 消息 id，每条唯一（去重键） |
+| `time` | integer | ntfy 接收时间，**秒**（Unix 时间戳）。注意与事件里的 `time`（毫秒）不同 |
+| `expires` | integer | 该消息从 ntfy 缓存清除的时间，秒（可有可无） |
+| `event` | string | 已发布消息为 `"message"`；`"open"`、`"keepalive"` 等为流控制 |
+| `topic` | string | 主题名（即 `screen.topic`） |
+| `title` | string | 消息标题，与事件的 `title` 相同 |
+| `message` | string | 事件本体（§3）的 JSON 字符串（`format: "json"` 时） |
+| `priority` | integer 1–5 | ntfy 优先级（见 §5） |
+| `tags` | string[] | ntfy 标签（emoji 名称，见 §5） |
+
+解析一条消息：
+
+```js
+if (envelope.event !== "message") continue   // 跳过 open / keepalive / …
+const event = JSON.parse(envelope.message)   // 结构化事件
+```
+
+## 3. 事件对象（公共字段）
+
+无论 `kind` 是什么，每个事件都包含以下字段：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `v` | integer | 协议版本，固定为 `1`。消费端应忽略不认识的字段；遇到不认识的 `v` 可以拒绝处理 |
+| `kind` | string | 事件类型：`start`、`tool`、`resume`、`waiting`、`heartbeat`、`done`、`failed`（§4） |
+| `seq` | integer ≥ 1 | 回合内事件序号：1、2、3……同一 `turn` 内严格递增 |
+| `time` | integer | 事件发生时间，**毫秒**（Unix 时间戳） |
+| `turn` | string | 回合 id（不透明字符串，如 `"ghux97"`）：同一回合所有事件相同；下一次运行开始会换新 id |
+| `agent` | string | 用户实际对话的 agent：`"claude"`、`"codex"`、`"gemini"`、`"opencode"` 等。请求经其它 magpie 转发时取真实客户端（`caller.agent`），不会是转发者 `"magpie"`。未知时为 `""` |
+| `agentName` | string | 展示名：`"Claude Code"`、`"Codex"` 等；表里没有的取首字母大写的 id；`agent` 为空时为 `"Agent"` |
+| `model` | string | 请求携带的模型 id（如 `"anthropic/deepseek-v4.1-flash-1214"`）；没有时为 `""` |
+| `project` | string | `cwd` 的最后一段目录名；没有时为 `""` |
+| `cwd` | string | agent 的工作目录；没有时为 `""` |
+| `via` | string[] | 请求经过的电脑列表，agent 所在电脑在前（如 `["xinhe-pc"]`）；agent 就跑在网关本机时为 `[]` |
+| `session` | string | magpie 传递的会话 id；没有时为 `""`（此时按 agent + 目录归并回合） |
+| `title` | string | 可读标题（与 `envelope.title` 相同） |
+| `text` | string | 可读正文（`format: "text"` 时的 `message`）；可能为 `""` |
+
+**回合（turn）与 `seq` 规则**：
+
+- 一个回合 = 从用户发消息到模型给出最终回答的一次运行。
+- 上一回合结束后，用户再发消息 → **新的 `turn` id，`seq` 从 1 重新开始**。
+- 上一回合**仍在运行**时用户又发了新消息（打断重启）→ **`turn` id 不变，`seq` 继续递增**，插件会补发一条带 `restarted: true` 的 `start` 事件，之后所有 `elapsedMs`/`seconds` 从这条新消息起算。
+- 上下文压缩（compaction）不改变 `turn` id。
+
+## 4. 事件类型（kind）
+
+`kind` 共 7 种。每种自己的字段只出现在该种事件里（`tools`、`tool`、`query`、`elapsedMs`、`seconds` 会在多种事件中复用）。
+
+### `start` — 回合开始
+
+第一个请求到达模型时发出（你的话进入模型），或运行中的回合被你的新消息重启时发出。嵌套子代理、无工具的旁路请求（标题、摘要、探测）、压缩摘要、recap 都不发。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `query` | string | 用户最后说的自己的话（来自 `ctx.query`），空白折叠为一行，超过 400 字符截断并加 `…`。**`screen.showQuery` 为 false 时不出现** |
+| `restarted` | `true` | 仅当用户新消息重启了一个仍在运行的回合时出现（同一 `turn`，`seq` 继续） |
+
+信封：priority `2`，tags `["arrow_forward"]`。
+
+```json
+{"v":1,"kind":"start","seq":1,"time":1798338414100,"turn":"ghux97","agent":"claude","agentName":"Claude Code","model":"anthropic/deepseek-v4.1-flash-1214","project":"magpie-gateway-notify","cwd":"E:\\work\\Magpie_custom\\magpie-gateway-notify","via":["xinhe-pc"],"session":"098fd0b1-2619-4519-a73b-071edf8ace4c","query":"用 Bash 执行 echo structured-ok","title":"▶ Claude Code · magpie-gateway-notify","text":"模型: anthropic/deepseek-v4.1-flash-1214\n来源: xinhe-pc\n\n用 Bash 执行 echo structured-ok"}
+```
+
+### `tool` — 模型请求调用工具
+
+回复里包含工具调用时发出（agent 即将执行这些工具）。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `tools` | string[] | 本次回复中出现的去重后的工具名，按首次出现顺序 |
+| `count` | integer ≥ 1 | 本次回复的工具调用总数 |
+| `calls` | array | 每个调用一项，按顺序：`{ "name": string, "brief": string }` |
+| `calls[].name` | string | 工具名（`"Bash"`、`"Read"`、`"Grep"` 等；为空时为 `"tool"`） |
+| `calls[].brief` | string | 入参的一行摘要：Bash → `command`；Read/Write/Edit/MultiEdit/NotebookEdit → `file_path`/`notebook_path`；Glob/Grep → `pattern`；WebFetch → `url`；WebSearch → `query`；Task/Agent → `description`；Skill → `skill`；SendMessage → `to`/`summary`；其它工具取第一个常见文本字段，否则取入参 JSON。空白折叠为单个空格，超过 160 字符截断并加 `…`。**`screen.showInputs` 为 false 时为 `""`**；入参为空对象 `{}` 时也为 `""` |
+
+信封：priority `2`，tags `["wrench"]`。
+
+```json
+{"v":1,"kind":"tool","seq":2,"time":1798338415037,"turn":"ghux97","…":"…","tools":["Bash"],"count":1,"calls":[{"name":"Bash","brief":"echo structured-ok"}],"title":"🔧 Bash","text":"echo structured-ok"}
+```
+
+### `resume` — 工具执行完毕，模型继续思考
+
+携带工具结果的下一请求到达时发出。每批工具调用发一条；之后同一回合的普通重试请求不会再补发。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `tool` | string | 刚完成的工具名，按顺序用 `" + "` 连接（如 `"Bash + Read"`） |
+| `tools` | string[] | 工具名列表，每次调用一项（重复保留） |
+| `elapsedMs` | integer ≥ 0 | 从 `tool` 事件到携带工具结果的请求之间的耗时（毫秒） |
+| `seconds` | integer | `Math.round(elapsedMs / 1000)` |
+
+信封：priority `2`，tags `["thought_balloon"]`。
+
+```json
+{"v":1,"kind":"resume","seq":3,"time":1798338415796,"turn":"ghux97","…":"…","tool":"Bash","tools":["Bash"],"elapsedMs":758,"seconds":1,"title":"💭 继续思考","text":"Bash · 1 秒"}
+```
+
+### `waiting` — 等待后台代理
+
+模型本轮回复已结束，但 Claude Code 启动的后台代理（`Agent`、`Workflow`、`SendMessage`）仍在运行。每次暂停只发一次；后台代理回报、主对话真正结束后才发 `done`。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `background` | integer ≥ 1 | 仍在运行的后台代理数量 |
+
+信封：priority `2`，tags `["hourglass_flowing_sand"]`。
+
+```json
+{"v":1,"kind":"waiting","seq":4,"time":1798338420000,"turn":"ghux97","…":"…","background":1,"title":"⏳ 等待后台代理","text":"后台代理: 1"}
+```
+
+### `heartbeat` — 仍在运行
+
+回合长时间没有新事件时，每 `screen.heartbeatSeconds` 秒发一次（回合内每次请求都会重置计时器；设为 `0` 关闭）。失败等待期（`failureHoldSeconds`）内不发；`done`/`failed` 后停止。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `state` | string | `"tool"`（工具运行中）、`"waiting"`（等后台代理）、`"thinking"`（模型思考/生成中） |
+| `tool` | string | 仅 `state` 为 `"tool"` 时出现：正在运行的工具名，用 `" + "` 连接 |
+| `elapsedMs` | integer ≥ 0 | 从回合开始（或最近一次重启）至今的毫秒数 |
+| `seconds` | integer | `Math.round(elapsedMs / 1000)` |
+| `query` | string | 用户提问，超过 200 字符截断。**`showQuery` 为 false 时不出现** |
+
+信封：priority `2`，tags `["stopwatch"]`。
+
+```json
+{"v":1,"kind":"heartbeat","seq":5,"time":1798338460000,"turn":"ghux97","…":"…","state":"tool","tool":"Bash","elapsedMs":60000,"seconds":60,"query":"用 Bash 执行 echo structured-ok","title":"⏱ 运行中 · 1 分钟","text":"工具: Bash\n模型: anthropic/deepseek-v4.1-flash-1214\n\n用 Bash 执行 echo structured-ok"}
+```
+
+### `done` / `failed` — 回合结束
+
+`done`：模型给出最终回答，不再请求工具。`failed`：请求失败（`errors: true`）；该事件会先等待 `failureHoldSeconds`，若期间回合继续（重试或你发了新消息）则丢弃，因此发出的 `failed` 一定是最终结果。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `ok` | boolean | `done` 为 `true`，`failed` 为 `false` |
+| `elapsedMs` | integer ≥ 0 | 回合开始 → 结束（`failed` 取失败发生时刻，不含 hold 等待） |
+| `seconds` | integer | `Math.round(elapsedMs / 1000)` |
+| `excerpt` | string | 仅当 `includeText` 开启且最终回答有文本时出现：回答折叠为一行，超过 `maxTextLength`（默认 200）截断并加 `…` |
+
+信封：`done` 为 priority `3`、tags `["white_check_mark"]`；`failed` 为 priority `4`、tags `["x"]`。
+
+```json
+{"v":1,"kind":"done","seq":6,"time":1798338416512,"turn":"ghux97","…":"…","ok":true,"elapsedMs":2413,"seconds":2,"title":"✅ Claude Code 完成 · magpie-gateway-notify","text":"用时 2 秒\n模型: anthropic/deepseek-v4.1-flash-1214"}
+{"v":1,"kind":"failed","seq":6,"time":1798338470000,"turn":"k2ab9x","…":"…","ok":false,"elapsedMs":60000,"seconds":60,"title":"❌ Claude Code 失败 · magpie-gateway-notify","text":"用时 1 分钟\n模型: claude-opus-4-7"}
+```
+
+### 一个完整回合
+
+```
+start (seq 1) → tool (2) → resume (3) → tool (4) → resume (5) → … → done (n)
+                       ↘ waiting（等后台代理）↗（主对话恢复后继续）
+回合安静超过 heartbeatSeconds 时，任意位置穿插 heartbeat (2, 3, …)
+```
+
+## 5. 优先级与标签
+
+ntfy 优先级（1 最低 … 5 最高）与 tags：
+
+| kind | priority | tags |
+|---|---|---|
+| `start` | 2 | `["arrow_forward"]` |
+| `tool` | 2 | `["wrench"]` |
+| `resume` | 2 | `["thought_balloon"]` |
+| `waiting` | 2 | `["hourglass_flowing_sand"]` |
+| `heartbeat` | 2 | `["stopwatch"]` |
+| `done` | 3 | `["white_check_mark"]` |
+| `failed` | 4 | `["x"]` |
+
+这些只是给 ntfy 客户端的提示。程序判断状态请用 `kind`、`ok`、`state`，不要依赖 `title`、`tags` 或 `priority` 的文案。
+
+## 6. 消费端读取规则
+
+- **排序**：同一 `turn` 内按 `seq` 排序（严格递增）。网络投递顺序不保证与 `seq` 一致。
+- **去重**：按信封 `id` 去重；同一 `turn` 里已见过的 `seq` 可忽略。
+- **归类**：`turn` 是一次运行；`session` 归并同一 agent 会话的多次运行；`via` + `project` 表示运行发生在哪台电脑、哪个目录。
+- **完整性**：一个回合可能没有 `tool`/`resume`（纯文本回答），可能没有 `waiting`，也可能直接 `start → done`。正常结束一定有且只有一条终态事件 `done` 或 `failed`。没有任何终态事件的回合表示被中断（插件宿主重启、magpie 重启、连接中断）。
+- **隐私开关只删字段，不改变 kind 和 seq**：`showQuery: false` → 没有 `query`；`showInputs: false` → 所有 `calls[].brief` 为 `""`；`includeText: false` → 没有 `excerpt`。
+- **判断是否结构化**：仅当 `screen.format` 为 `"json"`（默认）时，`JSON.parse(envelope.message)` 得到的对象才有 `v` 和 `kind`。`format: "text"` 时消息只是人类可读的 `text`。
+- **来源**：网关上的屏幕要处理其它 magpie 转发的请求，需开启 `allOrigins: true`；此时 `agent` 是真实客户端（`"claude"`），`via` 列出经过的电脑。
+- 嵌套子代理（subagent）内部的步骤永远不会发出。
+
+## 7. 消费示例
+
+参考订阅器 `screen.mjs`（Node 18+ / Bun，零依赖）：
+
+```sh
+node screen.mjs --server http://192.168.31.36:18080 --topic magpie-claude-status --json
+# 输出：{"id":"…","time":1798338415,"topic":"magpie-claude-status","title":"🔧 Bash","priority":2,"tags":["wrench"],"event":{…}}
+# 加 --poll 改为一次性拉取历史后退出；加 --raw 同时输出原始 ntfy 信封
+```
+
+直接用 curl + jq：
+
+```sh
+# 实时流：只要结构化事件
+curl -s http://192.168.31.36:18080/magpie-claude-status/json | jq -c 'select(.event=="message") | .message | fromjson'
+
+# 话题历史里所有已结束的回合
+curl -s "http://192.168.31.36:18080/magpie-claude-status/json?poll=1&since=all" \
+  | jq -c 'select(.event=="message") | .message | fromjson | select(.kind=="done" or .kind=="failed")'
+
+# 某个回合的工具调用及入参
+curl -s "http://192.168.31.36:18080/magpie-claude-status/json?poll=1&since=all" \
+  | jq -c 'select(.event=="message") | .message | fromjson | select(.turn=="ghux97" and .kind=="tool") | .calls[]'
+```
+
+最小 Node 消费示例：
+
+```js
+const res = await fetch("http://192.168.31.36:18080/magpie-claude-status/json", {
+  headers: { authorization: "Bearer <screen.token>" }, // 仅在配置了 screen.token 时需要
+})
+const dec = new TextDecoder()
+let buf = ""
+for await (const chunk of res.body) {
+  buf += dec.decode(chunk, { stream: true })
+  let nl
+  while ((nl = buf.indexOf("\n")) >= 0) {
+    const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1)
+    if (!line) continue
+    const env = JSON.parse(line)
+    if (env.event !== "message") continue
+    let ev; try { ev = JSON.parse(env.message) } catch { continue }
+    if (ev.v !== 1) continue
+    // ev.kind, ev.turn, ev.seq, ev.agent, ev.project, …
+  }
+}
+```
+
+## 8. 版本
+
+`v` 是事件对象的协议版本，当前为 `1`。在 `v: 1` 内可能新增可选字段或新的 `kind` 值：消费端必须忽略不认识的字段和 `kind`。不兼容的变更会提升 `v`。信封格式属于 ntfy 自身，不受 `v` 约束。
