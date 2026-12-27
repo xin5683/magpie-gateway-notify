@@ -74,8 +74,10 @@ export const defaults = {
   accountCooldownMinutes: 60,
   // the status screen: every step of a running turn published to an ntfy
   // topic (start, tool, resume, waiting, heartbeat, done, failed), off until
-  // enabled with a topic. heartbeatSeconds 0 turns the heartbeat off
-  screen: { enabled: false, server: "", topic: "", token: "", heartbeatSeconds: 60, showQuery: true, showInputs: true },
+  // enabled with a topic. heartbeatSeconds 0 turns the heartbeat off. format
+  // "json": the message is the event as JSON (for programs); "text": the
+  // human lines
+  screen: { enabled: false, server: "", topic: "", token: "", heartbeatSeconds: 60, showQuery: true, showInputs: true, format: "json" },
 }
 
 const words = {
@@ -120,6 +122,7 @@ export function options(raw) {
     heartbeatSeconds: Math.max(0, Math.min(3600, Number(sc.heartbeatSeconds ?? defaults.screen.heartbeatSeconds) || 0)),
     showQuery: sc.showQuery !== false,
     showInputs: sc.showInputs !== false,
+    format: sc.format === "text" ? "text" : "json",
   }
   o.accounts = o.accounts !== false
   o.accountCooldownMinutes = Math.max(0, Number(o.accountCooldownMinutes ?? defaults.accountCooldownMinutes) || 0)
@@ -134,12 +137,12 @@ const baseOf = (ctx) => ctx?.session ? `s:${ctx.session}` : who(ctx) && ctx?.cwd
 // the agent the user is talking to: a request another magpie passed on
 // carries agent "magpie" and names the real agent in caller.agent
 const who = (ctx) => (typeof ctx?.caller?.agent === "string" && ctx.caller.agent) || ctx?.agent || ""
-// the computers a request came through (caller.via: the agent's first; none
-// when the agent runs on this computer), as one line
+// the computers a request came through (caller.via: the agent's first; empty
+// when the agent runs on this computer)
 const viaOf = (ctx) => {
   const v = ctx?.caller?.via
-  if (Array.isArray(v)) return v.filter((x) => typeof x === "string" && x).join(" → ")
-  return typeof v === "string" ? v : ""
+  if (Array.isArray(v)) return v.filter((x) => typeof x === "string" && x)
+  return typeof v === "string" && v ? [v] : []
 }
 const agentLabel = (agent) => names[agent] ?? (agent ? agent[0].toUpperCase() + agent.slice(1) : "Agent")
 const projectOf = (turn) => turn.cwd ? turn.cwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop() : ""
@@ -267,6 +270,7 @@ export function onRequest(body, ctx) {
       const nested = subagent(body, ctx.protocol) || parentActive(base, t)
       turn = {
         key, base, start: t, seen: t, agent, model: ctx.model ?? body?.model ?? "", cwd: ctx.cwd ?? "", via: viaOf(ctx), query: "",
+        session: typeof ctx.session === "string" ? ctx.session : "", id: hash(`${key}|${t}`), seq: 0,
         busy: 0, waiting: false, nested, failed: null, background: new Map(), compactedAt: 0, lastTool: null, heartbeat: null, paused: false,
       }
       turns.set(key, turn)
@@ -301,14 +305,14 @@ export function onRequest(body, ctx) {
       if (opened || restarted) {
         turn.query = q
         turn.lastTool = null
-        screenStart(o, screen, turn)
+        screenStart(o, screen, turn, restarted)
       } else if (q && !resumed) {
         turn.query = q
       }
       if (!opened && !restarted && turn.lastTool) {
         const lt = turn.lastTool
         turn.lastTool = null
-        screenResume(o, screen, turn, lt.names.join(" + "), t - lt.at)
+        screenResume(o, screen, turn, lt.names, t - lt.at)
       }
       beat(o, screen, turn)
     }
@@ -427,78 +431,88 @@ function notify(key, turn, t, ok, text, o) {
 // ---- the status screen: every step of a running turn, on one ntfy topic.
 // Not gated by minMinutes or the cooldown (those are for the push that closes
 // a turn); a failure still waits out failureHoldSeconds, since agents retry.
-function screenSend(o, ch, m) {
-  dispatch(o, m, [ch])
+//
+// One event is one ntfy message. The title, priority and tags are the ntfy
+// envelope; the content is the event as JSON (screen.format "json", the
+// default) so a program can read the topic, or the human lines ("text").
+// ntfy keeps nothing beyond its own envelope (unknown JSON fields are
+// dropped), so the JSON is the message itself.
+function sendScreen(o, ch, turn, kind, title, body, fields, priority, tags) {
+  turn.seq = (turn.seq ?? 0) + 1
+  const event = {
+    v: 1, kind, seq: turn.seq, time: now(), turn: turn.id ?? "",
+    agent: turn.agent, agentName: agentLabel(turn.agent), model: turn.model,
+    project: projectOf(turn), cwd: turn.cwd ?? "", via: turn.via ?? [], session: turn.session ?? "",
+    ...fields,
+  }
+  const ok = kind !== "failed"
+  if (o.screen.format === "json") {
+    const payload = { ...event, title, text: body }
+    dispatch(o, { title, body: JSON.stringify(payload), ok, priority, tags, event: payload }, [ch])
+  } else {
+    dispatch(o, { title, body, ok, priority, tags, event }, [ch])
+  }
 }
 
-function screenStart(o, ch, turn) {
+function screenStart(o, ch, turn, restarted) {
   const w = words[o.lang]
   const project = projectOf(turn)
   const lines = []
   if (turn.model) lines.push(`${w.model}: ${turn.model}`)
-  if (turn.via) lines.push(`${w.via}: ${turn.via}`)
+  if (turn.via?.length) lines.push(`${w.via}: ${turn.via.join(" → ")}`)
   const q = o.screen.showQuery ? oneLine(turn.query, 400) : ""
   if (q) { if (lines.length) lines.push(""); lines.push(q) }
-  screenSend(o, ch, {
-    title: `▶ ${agentLabel(turn.agent)}${project ? ` · ${project}` : ""}`, body: lines.join("\n"), ok: true, priority: 2, tags: ["arrow_forward"],
-    event: { kind: "start", agent: turn.agent, model: turn.model, project, ...(turn.via ? { via: turn.via } : {}) },
-  })
+  sendScreen(o, ch, turn, "start", `▶ ${agentLabel(turn.agent)}${project ? ` · ${project}` : ""}`, lines.join("\n"), {
+    ...(o.screen.showQuery ? { query: q } : {}),
+    ...(restarted ? { restarted: true } : {}),
+  }, 2, ["arrow_forward"])
 }
 
 function screenTool(o, ch, turn, calls) {
   const distinct = [...new Set(calls.map((c) => c.name || "tool"))]
   const title = `🔧 ${distinct.join(" + ")}${calls.length > distinct.length ? ` ×${calls.length}` : ""}`
+  const listed = calls.map((c) => ({ name: c.name || "tool", brief: o.screen.showInputs ? toolBrief(c.name, c.input, 160) : "" }))
   const lines = []
-  if (o.screen.showInputs) {
-    for (const c of calls) {
-      const brief = toolBrief(c.name, c.input, 160)
-      if (brief) lines.push(distinct.length > 1 ? `${c.name || "tool"}: ${brief}` : brief)
-    }
-  }
-  screenSend(o, ch, {
-    title, body: lines.join("\n"), ok: true, priority: 2, tags: ["wrench"],
-    event: { kind: "tool", agent: turn.agent, tools: distinct, count: calls.length, project: projectOf(turn) },
-  })
+  for (const c of listed) if (c.brief) lines.push(distinct.length > 1 ? `${c.name}: ${c.brief}` : c.brief)
+  sendScreen(o, ch, turn, "tool", title, lines.join("\n"), { tools: distinct, count: calls.length, calls: listed }, 2, ["wrench"])
 }
 
-function screenResume(o, ch, turn, label, elapsed) {
+function screenResume(o, ch, turn, names, elapsed) {
   const w = words[o.lang]
   const ms = Math.max(0, elapsed)
-  screenSend(o, ch, {
-    title: `💭 ${w.thinking}`, body: label ? `${label} · ${duration(ms, w)}` : "", ok: true, priority: 2, tags: ["thought_balloon"],
-    event: { kind: "resume", agent: turn.agent, tool: label, seconds: Math.round(ms / 1000), project: projectOf(turn) },
-  })
+  const label = names.join(" + ")
+  sendScreen(o, ch, turn, "resume", `💭 ${w.thinking}`, label ? `${label} · ${duration(ms, w)}` : "", {
+    tool: label, tools: names, elapsedMs: ms, seconds: Math.round(ms / 1000),
+  }, 2, ["thought_balloon"])
 }
 
 function screenWaiting(o, ch, turn) {
   const w = words[o.lang]
-  screenSend(o, ch, {
-    title: `⏳ ${w.waiting}`, body: `${w.background}: ${turn.background.size}`, ok: true, priority: 2, tags: ["hourglass_flowing_sand"],
-    event: { kind: "waiting", agent: turn.agent, background: turn.background.size, project: projectOf(turn) },
-  })
+  sendScreen(o, ch, turn, "waiting", `⏳ ${w.waiting}`, `${w.background}: ${turn.background.size}`, { background: turn.background.size }, 2, ["hourglass_flowing_sand"])
 }
 
 function screenHeartbeat(o, ch, turn, t) {
   const w = words[o.lang]
   const elapsed = Math.max(0, t - turn.start)
-  const state = turn.lastTool ? `${w.tool}: ${turn.lastTool.names.join(" + ")}` : turn.waiting ? w.waiting : w.thinking
-  const lines = [state]
+  const state = turn.lastTool ? "tool" : turn.paused && turn.background.size > 0 ? "waiting" : "thinking"
+  const tool = turn.lastTool ? turn.lastTool.names.join(" + ") : ""
+  const lines = [state === "tool" ? `${w.tool}: ${tool}` : state === "waiting" ? w.waiting : w.thinking]
   if (turn.model) lines.push(`${w.model}: ${turn.model}`)
   const q = o.screen.showQuery ? oneLine(turn.query, 200) : ""
   if (q) lines.push("", q)
-  screenSend(o, ch, {
-    title: `⏱ ${w.running} · ${duration(elapsed, w)}`, body: lines.join("\n"), ok: true, priority: 2, tags: ["stopwatch"],
-    event: { kind: "heartbeat", agent: turn.agent, model: turn.model, project: projectOf(turn), seconds: Math.round(elapsed / 1000) },
-  })
+  sendScreen(o, ch, turn, "heartbeat", `⏱ ${w.running} · ${duration(elapsed, w)}`, lines.join("\n"), {
+    state, ...(tool ? { tool } : {}), elapsedMs: elapsed, seconds: Math.round(elapsed / 1000),
+    ...(o.screen.showQuery ? { query: q } : {}),
+  }, 2, ["stopwatch"])
 }
 
 function screenEnd(o, ch, turn, t, ok, text) {
   if (!ch) return
-  const m = message(turn, t - turn.start, ok, text, o)
-  m.priority = ok ? 3 : 4
-  m.tags = ok ? ["white_check_mark"] : ["x"]
-  if (turn.via) m.event = { ...m.event, via: turn.via }
-  dispatch(o, m, [ch])
+  const ms = Math.max(0, t - turn.start)
+  const m = message(turn, ms, ok, text, o)
+  sendScreen(o, ch, turn, ok ? "done" : "failed", m.title, m.body, {
+    ok, elapsedMs: ms, seconds: Math.round(ms / 1000), ...(m.excerpt ? { excerpt: m.excerpt } : {}),
+  }, ok ? 3 : 4, ok ? ["white_check_mark"] : ["x"])
 }
 
 // the status screen's heartbeat: a timer while a top-level turn runs, re-armed

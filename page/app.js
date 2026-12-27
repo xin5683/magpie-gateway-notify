@@ -9,7 +9,8 @@
 
   var DEFAULTS = { enabled: true, channels: [], minMinutes: 3, cooldownSeconds: 30, errors: true, agents: [], allOrigins: false, includeText: false, accounts: true, lang: "en" }
   // the status screen's options, nested under "screen"
-  var SCREEN = { enabled: false, server: "", topic: "", token: "", heartbeatSeconds: 60, showQuery: true, showInputs: true }
+  var SCREEN = { enabled: false, server: "", topic: "", token: "", heartbeatSeconds: 60, showQuery: true, showInputs: true, format: "json" }
+  var FORMATS = [["json", "JSON (structured)"], ["text", "Text (readable everywhere)"]]
   // kind -> { name, fields: [key, label, kind, required] }
   var KINDS = {
     ntfy: { name: "ntfy", fields: [["topic", "Topic", "text", 1], ["server", "Server", "text"], ["token", "Token", "secret"], ["priority", "Priority", "number"]] },
@@ -44,6 +45,7 @@
     r.agents = Array.isArray(r.agents) ? r.agents.map(String) : typeof r.agents === "string" && r.agents ? r.agents.split(",").map(function (s) { return s.trim() }).filter(Boolean) : []
     r.screen = Object.assign({}, SCREEN, r.screen && typeof r.screen === "object" ? r.screen : {})
     r.screen.heartbeatSeconds = Number(r.screen.heartbeatSeconds) || 0
+    r.screen.format = r.screen.format === "text" ? "text" : "json"
     return r
   }
   function change() { note = ["", false]; renderBar() }
@@ -242,6 +244,11 @@
     sb.appendChild(numberRow("Heartbeat every (seconds, 0 off)", "heartbeatSeconds", draft.screen))
     sb.appendChild(switchRow("Show what was asked", "showQuery", draft.screen))
     sb.appendChild(switchRow("Show tool inputs", "showInputs", draft.screen))
+    var fr = el("div", "row")
+    fr.appendChild(el("span", "name", t("Payload format")))
+    var cur = FORMATS.filter(function (f) { return f[0] === draft.screen.format })[0] || FORMATS[0]
+    fr.appendChild(menu(t(cur[1]), FORMATS.map(function (f) { return [f[0], t(f[1])] }), draft.screen.format, function (v) { draft.screen.format = v; change(); render() }))
+    sb.appendChild(fr)
     sc.appendChild(sb)
     root.appendChild(sc)
 

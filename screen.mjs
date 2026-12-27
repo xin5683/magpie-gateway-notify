@@ -6,7 +6,13 @@
 //
 //   node screen.mjs --server http://192.168.31.36:18080 --topic magpie-claude-status
 //   node screen.mjs --server ... --topic ... --poll     # print what is there, then exit
-//   node screen.mjs --server ... --topic ... --raw      # also print the ntfy JSON
+//   node screen.mjs --server ... --topic ... --json     # one JSON object per message, for scripts
+//   node screen.mjs --server ... --topic ... --raw      # also print the ntfy JSON envelope
+//
+// The plugin's screen.format "json" (the default) puts its event as JSON in
+// each message; this viewer prints those as the same human lines (or, with
+// --json, as {id, time, topic, title, priority, tags, event} lines). With
+// "text" the message is the lines already.
 //
 // --server, --topic and --token default to $NTFY_SERVER, $NTFY_TOPIC and
 // $NTFY_TOKEN; the server defaults to https://ntfy.sh.
@@ -19,7 +25,7 @@ const PRIORITY = { 1: { color: "\x1b[2m", mark: "·" }, 2: { color: "\x1b[36m", 
 export function parseArgs(argv, env = process.env) {
   const opts = {
     server: env.NTFY_SERVER || "https://ntfy.sh", topic: env.NTFY_TOPIC || "", token: env.NTFY_TOKEN || "",
-    raw: false, poll: false, help: false, color: !env.NO_COLOR && !!process.stdout.isTTY,
+    raw: false, json: false, poll: false, help: false, color: !env.NO_COLOR && !!process.stdout.isTTY,
   }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
@@ -28,6 +34,7 @@ export function parseArgs(argv, env = process.env) {
     else if (a === "--topic" || a === "-t") opts.topic = val()
     else if (a === "--token") opts.token = val()
     else if (a === "--raw") opts.raw = true
+    else if (a === "--json") opts.json = true
     else if (a === "--poll") opts.poll = true
     else if (a === "--no-color") opts.color = false
     else if (a === "--color") opts.color = true
@@ -47,9 +54,32 @@ function clockOf(m) {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
+// the screen's structured event, when the message carries one (screen.format
+// "json": the message is the event as JSON); null for a plain text message
+export function parsePayload(m) {
+  if (typeof m?.message !== "string" || !m.message.startsWith("{")) return null
+  try {
+    const p = JSON.parse(m.message)
+    return p && typeof p === "object" && typeof p.kind === "string" ? p : null
+  } catch {
+    return null
+  }
+}
+
+// one message as --json prints it: the ntfy envelope, with the structured
+// event under "event" (or the plain text under "message")
+export function jsonLine(m) {
+  const p = parsePayload(m)
+  const out = { id: m.id, time: m.time, topic: m.topic, title: m.title, priority: m.priority ?? 0, tags: m.tags ?? [] }
+  if (p) out.event = p
+  else out.message = m.message
+  return JSON.stringify(out)
+}
+
 // one ntfy message as the terminal shows it: the time, a priority mark and
-// the title, then the body indented under it. "" for anything that is not a
-// message (ntfy's keepalive and open events).
+// the title, then the body indented under it (the event's "text" when the
+// message is structured). With --json, one JSON object per message instead.
+// "" for anything that is not a message (ntfy's keepalive and open events).
 export function formatMessage(m, opts = {}) {
   if (!m || typeof m !== "object") return ""
   const color = opts.color !== false
@@ -57,10 +87,12 @@ export function formatMessage(m, opts = {}) {
   const out = []
   if (opts.raw) out.push(c(DIM, JSON.stringify(m)))
   if (m.event && m.event !== "message") return out.join("\n")
-  const p = PRIORITY[Number(m.priority)] ?? PRIORITY[3]
-  const title = m.title || (Array.isArray(m.tags) ? m.tags.map((t) => `:${t}:`).join(" ") : "") || m.id || ""
-  out.push(`${c(DIM, `[${clockOf(m)}]`)} ${c(p.color, p.mark)} ${c(BOLD, title)}`)
-  const body = typeof m.message === "string" ? m.message : ""
+  if (opts.json) { out.push(jsonLine(m)); return out.join("\n") }
+  const p = parsePayload(m)
+  const pr = PRIORITY[Number(m.priority)] ?? PRIORITY[3]
+  const title = m.title || p?.title || (Array.isArray(m.tags) ? m.tags.map((t) => `:${t}:`).join(" ") : "") || m.id || ""
+  out.push(`${c(DIM, `[${clockOf(m)}]`)} ${c(pr.color, pr.mark)} ${c(BOLD, title)}`)
+  const body = p ? (typeof p.text === "string" ? p.text : "") : (typeof m.message === "string" ? m.message : "")
   for (const line of body.split(/\r?\n/)) out.push(line ? `${c(DIM, "  ")}${line}` : "")
   return out.join("\n")
 }
@@ -132,7 +164,7 @@ async function main() {
   let opts
   try { opts = parseArgs(process.argv.slice(2)) } catch (e) { console.error(`[screen] ${e?.message ?? e}`); process.exit(2) }
   if (opts.help || !opts.topic) {
-    console.error("usage: node screen.mjs --server <url> --topic <topic> [--token <token>] [--poll] [--raw] [--no-color]")
+    console.error("usage: node screen.mjs --server <url> --topic <topic> [--token <token>] [--poll] [--json] [--raw] [--no-color]")
     process.exit(opts.help ? 0 : 2)
   }
   if (opts.poll) return pollTopic(opts)

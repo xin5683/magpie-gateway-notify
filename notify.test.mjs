@@ -7,7 +7,7 @@ import { readFileSync, readdirSync } from "node:fs"
 import { onRequest, onResponse, onSignIn, signInMessage, reset, settled, options, duration, message } from "./notify.hooks.mjs"
 import { opensTurn, ending, hasTools, firstWords, compacting, continued, notificationOnly, background, subagent, progressSummary, recap, toolCalls, toolBrief } from "./turn.mjs"
 import { send, usable } from "./channels.mjs"
-import { parseArgs, formatMessage } from "./screen.mjs"
+import { parseArgs, formatMessage, parsePayload, jsonLine } from "./screen.mjs"
 
 const realFetch = globalThis.fetch
 let calls = []
@@ -1235,8 +1235,11 @@ test("captured 2.1.330: a long background agent run with summaries between its r
 
 // ---- the status screen: every step of a running turn on an ntfy topic ----
 const SCR = "http://192.168.31.36:18080"
-const scrOpts = (extra = {}) => ({ channels: [], screen: { enabled: true, server: SCR, topic: "magpie-claude-status", heartbeatSeconds: 0, ...extra } })
+// format "text" for the human-line tests; scrJson() is the default: the event as JSON
+const scrOpts = (extra = {}) => ({ channels: [], screen: { enabled: true, server: SCR, topic: "magpie-claude-status", heartbeatSeconds: 0, format: "text", ...extra } })
+const scrJson = (extra = {}) => ({ channels: [], screen: { enabled: true, server: SCR, topic: "magpie-claude-status", heartbeatSeconds: 0, ...extra } })
 const scrCalls = () => calls.map((c) => JSON.parse(c.body))
+const payloads = () => scrCalls().map((m) => JSON.parse(m.message))
 const aBash = { type: "message", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "npm test" } }] }
 const aReadUse = { type: "message", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "t2", name: "Read", input: { file_path: "/home/ted/code/magpie-plugins/turn.mjs" } }] }
 
@@ -1272,7 +1275,10 @@ test("toolBrief names what a tool call is about, on one line", () => {
 
 test("status screen: off by default; no topic, no screen; the top switch turns it off", async () => {
   const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"))
-  expect(options(pkg.magpie.options).screen).toEqual({ enabled: false, server: "", topic: "", token: "", heartbeatSeconds: 60, showQuery: true, showInputs: true })
+  expect(options(pkg.magpie.options).screen).toEqual({ enabled: false, server: "", topic: "", token: "", heartbeatSeconds: 60, showQuery: true, showInputs: true, format: "json" })
+  expect(options({ screen: { enabled: true, topic: "t" } }).screen.format).toBe("json") // the default: structured
+  expect(options({ screen: { enabled: true, topic: "t", format: "text" } }).screen.format).toBe("text")
+  expect(options({ screen: { enabled: true, topic: "t", format: "bogus" } }).screen.format).toBe("json")
   const c = ctx("anthropic", { options: { channels: [], screen: { enabled: true, topic: "" } } })
   onRequest(aUser, c)
   expect(c.state.notify).toBeUndefined()
@@ -1480,4 +1486,97 @@ test("screen.mjs renders ntfy messages and reads its options", () => {
   expect(parseArgs([], { NTFY_SERVER: "http://env", NTFY_TOPIC: "t", NTFY_TOKEN: "k" })).toMatchObject({ server: "http://env", topic: "t", token: "k" })
   expect(parseArgs(["mytopic"], {}).topic).toBe("mytopic")
   expect(() => parseArgs(["--nope"], {})).toThrow()
+})
+
+// ---- structured events (screen.format "json", the default) ----
+test("status screen: structured events by default: the message is the event as JSON", async () => {
+  const o = scrJson()
+  await exchange("anthropic", aUser, aBash, { options: o, query: "fix the test" })
+  clock += 4_000
+  await exchange("anthropic", aResult, aReadUse, { options: o })
+  clock += 2_000
+  await exchange("anthropic", aResult, aFinal, { options: o })
+  const env = scrCalls()
+  const ev = payloads()
+  expect(env).toHaveLength(6)
+  // the ntfy envelope stays human-readable (title, priority, tags); the message is the event
+  expect(env[1]).toMatchObject({ topic: "magpie-claude-status", title: "🔧 Bash", priority: 2, tags: ["wrench"] })
+  const base = { v: 1, agent: "claude", agentName: "Claude Code", model: "claude-opus", project: "magpie-plugins", cwd: "/home/ted/code/magpie-plugins", via: [], session: "sess-1" }
+  expect(ev[0]).toMatchObject({ ...base, kind: "start", seq: 1, time: 1_000_000, query: "fix the test", title: "▶ Claude Code · magpie-plugins", text: "Model: claude-opus\n\nfix the test" })
+  expect(typeof ev[0].turn).toBe("string")
+  expect(ev[1]).toMatchObject({ ...base, kind: "tool", seq: 2, time: 1_000_000, turn: ev[0].turn, tools: ["Bash"], count: 1, calls: [{ name: "Bash", brief: "npm test" }], title: "🔧 Bash", text: "npm test" })
+  expect(ev[2]).toMatchObject({ kind: "resume", seq: 3, time: 1_004_000, tool: "Bash", tools: ["Bash"], elapsedMs: 4_000, seconds: 4, title: "💭 thinking", text: "Bash · 4 s" })
+  expect(ev[3]).toMatchObject({ kind: "tool", seq: 4, tools: ["Read"], calls: [{ name: "Read", brief: "/home/ted/code/magpie-plugins/turn.mjs" }] })
+  expect(ev[4]).toMatchObject({ kind: "resume", seq: 5, elapsedMs: 2_000, seconds: 2, tool: "Read" })
+  expect(ev[5]).toMatchObject({ ...base, kind: "done", seq: 6, time: 1_006_000, ok: true, elapsedMs: 6_000, seconds: 6, title: "✅ Claude Code done · magpie-plugins", text: "took 6 s\nModel: claude-opus" })
+  expect(ev.every((e) => e.turn === ev[0].turn)).toBe(true) // one turn id for every event of the turn
+  expect(ev.map((e) => e.seq)).toEqual([1, 2, 3, 4, 5, 6])
+  expect(env[5]).toMatchObject({ priority: 3, tags: ["white_check_mark"] })
+  // a new message from the user starts a new turn id and seq
+  await exchange("anthropic", aUser, aFinal, { options: o, query: "next question" })
+  const ev2 = payloads().slice(6)
+  expect(ev2[0]).toMatchObject({ kind: "start", seq: 1, query: "next question" })
+  expect(ev2[0].turn).not.toBe(ev[0].turn)
+})
+
+test("status screen: structured events carry heartbeat state, failure, privacy switches and via", async () => {
+  // heartbeat: state and tool; query only with showQuery
+  const o = scrJson({ heartbeatSeconds: 30 })
+  await exchange("anthropic", aUser, aBash, { options: o, query: "fix the test" })
+  await wait(30_000)
+  const hb = payloads().at(-1)
+  expect(hb).toMatchObject({ kind: "heartbeat", seq: 3, state: "tool", tool: "Bash", elapsedMs: 30_000, seconds: 30, query: "fix the test", title: "⏱ running · 30 s" })
+  expect(hb.text).toContain("Tool: Bash")
+  // showQuery / showInputs off: no query, empty briefs, still structured
+  reset(() => clock, fakeTimers); calls = []
+  await exchange("anthropic", aUser, aBash, { options: scrJson({ showQuery: false, showInputs: false }), query: "secret question" })
+  const [s, t] = payloads()
+  expect(s.query).toBeUndefined()
+  expect(s.text).not.toContain("secret question")
+  expect(t).toMatchObject({ kind: "tool", tools: ["Bash"], count: 1, calls: [{ name: "Bash", brief: "" }], text: "" })
+  // failure: ok false, held out failureHoldSeconds, then sent; heartbeat state while a tool runs
+  reset(() => clock, fakeTimers); calls = []
+  await exchange("anthropic", aUser, aBash, { options: scrJson(), query: "fix the test" })
+  clock += 60_000
+  await exchange("anthropic", aResult, null, { options: scrJson(), success: false })
+  await wait(60_000)
+  const f = payloads().at(-1)
+  expect(f).toMatchObject({ kind: "failed", ok: false, elapsedMs: 60_000, seconds: 60, title: "❌ Claude Code failed · magpie-plugins" })
+  expect(f.text).toContain("took 1 min")
+  // while waiting for background agents: state "waiting"
+  reset(() => clock, fakeTimers); calls = []
+  const bgOpts = scrJson({ heartbeatSeconds: 30 })
+  await send1("agent-1-main", { options: bgOpts, query: "research the repo" })
+  minutes(1)
+  await send1("agent-3-launched", { options: bgOpts })
+  const w = payloads().at(-1)
+  expect(w).toMatchObject({ kind: "waiting", background: 1, title: "⏳ waiting for background agents" })
+  await wait(30_000)
+  expect(payloads().at(-1)).toMatchObject({ kind: "heartbeat", state: "waiting" })
+  expect(payloads().at(-1).tool).toBeUndefined()
+  // on a gateway: via is the list of computers; the agent is the caller's
+  reset(() => clock, fakeTimers); calls = []
+  const gw = { origin: "gateway-key", agent: "magpie", caller: { agent: "claude", via: ["xinhe-pc", "study-pc"] } }
+  await exchange("anthropic", aUser, aBash, { ...gw, options: { ...scrJson(), allOrigins: true }, query: "fix the test" })
+  const g = payloads()
+  expect(g[0]).toMatchObject({ kind: "start", agent: "claude", agentName: "Claude Code", via: ["xinhe-pc", "study-pc"] })
+  expect(g[0].text).toContain("From: xinhe-pc → study-pc")
+})
+
+test("screen.mjs reads structured events, prints them as lines, and --json as NDJSON", () => {
+  const structured = { v: 1, kind: "tool", seq: 2, turn: "t1", agent: "claude", title: "🔧 Bash", text: "npm test", tools: ["Bash"], calls: [{ name: "Bash", brief: "npm test" }] }
+  const env = { id: "abc", time: 1700000000, event: "message", topic: "scr", title: "🔧 Bash", message: JSON.stringify(structured), priority: 2, tags: ["wrench"] }
+  expect(parsePayload(env)).toEqual(structured)
+  expect(parsePayload({ message: "plain text" })).toBeNull()
+  expect(parsePayload({ message: '{"kind":"x"' })).toBeNull()
+  expect(parsePayload({ message: '{"not":"an event"}' })).toBeNull()
+  expect(formatMessage(env, { color: false })).toMatch(/^\[\d\d:\d\d:\d\d\] • 🔧 Bash\n  npm test$/)
+  expect(JSON.parse(formatMessage(env, { color: false, json: true }))).toEqual({ id: "abc", time: 1700000000, topic: "scr", title: "🔧 Bash", priority: 2, tags: ["wrench"], event: structured })
+  expect(jsonLine(env)).toBe(formatMessage(env, { color: false, json: true }))
+  // a plain text message still renders, and prints as text under --json
+  const plain = { id: "p", time: 1700000000, event: "message", topic: "scr", title: "T", message: "hello\nworld", priority: 3 }
+  expect(formatMessage(plain, { color: false })).toMatch(/● T\n  hello\n  world$/)
+  expect(JSON.parse(formatMessage(plain, { color: false, json: true }))).toMatchObject({ id: "p", message: "hello\nworld" })
+  expect(formatMessage({ event: "keepalive" }, { color: false, json: true })).toBe("")
+  expect(parseArgs(["--json", "-t", "x"], {}).json).toBe(true)
 })

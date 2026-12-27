@@ -90,11 +90,42 @@ The screen's options, nested under `screen`:
   "token": "",               // Bearer token, if the server asks for one
   "heartbeatSeconds": 60,    // 0 turns the heartbeat off
   "showQuery": true,         // include your last question (ctx.query)
-  "showInputs": true         // include the brief tool inputs (file paths, commands, …)
+  "showInputs": true,        // include the brief tool inputs (file paths, commands, …)
+  "format": "json"           // "json": the message is the event as JSON; "text": human lines
 }
 ```
 
 The screen is sent only to its own topic, never to the channels; the page's top switch (`enabled: false`) or `screen.enabled: false` turns it off. A subagent's steps are left out, like its pushes.
+
+### Structured events
+
+Every message on the topic is a structured event. The ntfy envelope is JSON as always (`GET <server>/<topic>/json` or `/sse` streams one JSON object per line: `id`, `time`, `event`, `topic`, `title`, `message`, `priority`, `tags`), and with `format: "json"` (the default) its `message` is the event as a JSON object — ntfy drops any fields of its own beyond the envelope, so the event is the message:
+
+```json
+{"v":1,"kind":"tool","seq":2,"time":1798337300000,"turn":"k3f9a1x2","agent":"claude","agentName":"Claude Code","model":"rock5b/anthropic/deepseek-v4.1-flash-1214[1m]","project":"my-project","cwd":"/home/ted/code/my-project","via":["xinhe-pc"],"session":"d34b8b92-…","tools":["Bash"],"count":1,"calls":[{"name":"Bash","brief":"npm test"}],"title":"🔧 Bash","text":"npm test"}
+```
+
+Every event has: `v` (schema version, 1), `kind` (`start`, `tool`, `resume`, `waiting`, `heartbeat`, `done`, `failed`), `seq` (1, 2, … within the turn), `time` (ms since the epoch), `turn` (opaque id of the turn: the same for all its events, a new one when your next message starts the turn over), `agent` and `agentName`, `model`, `project` and `cwd`, `via` (the computers the request came through, `[]` on the gateway's own computer), `session` (the agent's session id), and the human `title` and `text` the terminal viewer shows (`text` is the `message` of `format: "text"`). Then, by kind:
+
+| kind | own fields |
+|---|---|
+| start | `query` (your question, with `showQuery`), `restarted: true` when a new message from you started the turn over |
+| tool | `tools` (distinct names), `count`, `calls: [{name, brief}]` (`brief` is "" with `showInputs` off) |
+| resume | `tool` (e.g. `"Bash + Read"`), `tools`, `elapsedMs`, `seconds` |
+| waiting | `background` (how many background agents are still out) |
+| heartbeat | `state` (`"tool"`, `"waiting"` or `"thinking"`), `tool` (when a tool runs), `elapsedMs`, `seconds`, `query` (with `showQuery`) |
+| done / failed | `ok`, `elapsedMs`, `seconds`, `excerpt` (when `includeText` adds one) |
+
+Reading it:
+
+```sh
+# every finished turn, as NDJSON
+node screen.mjs --server http://192.168.31.36:18080 --topic magpie-claude-status --json --poll | jq -c 'select(.event.kind=="done")'
+# or straight from ntfy
+curl -s "http://192.168.31.36:18080/magpie-claude-status/json?poll=1&since=all" | jq -c 'select(.event=="message") | .message | fromjson | select(.kind=="done")'
+```
+
+With `format: "text"` the message is the human lines instead (what the ntfy app shows cleanly); the envelope's `title`, `priority` and `tags` are the same either way.
 
 ### Terminal viewer
 
@@ -104,10 +135,11 @@ The screen is sent only to its own topic, never to the channels; the page's top 
 node screen.mjs --server http://192.168.31.36:18080 --topic magpie-claude-status
 # or: NTFY_SERVER=… NTFY_TOPIC=… NTFY_TOKEN=… node screen.mjs
 node screen.mjs --server … --topic … --poll      # print what the topic holds, then exit
-node screen.mjs --server … --topic … --raw       # also print the ntfy JSON
+node screen.mjs --server … --topic … --json      # one {id, time, topic, title, priority, tags, event} JSON per message
+node screen.mjs --server … --topic … --raw       # also print the ntfy JSON envelope
 ```
 
-It reads ntfy's JSON stream (`GET <server>/<topic>/json`) and reconnects with a backoff from 1 s to 30 s. `--no-color` (or `NO_COLOR`) turns colors off; a pipe to a file gets plain text. The same topic shows in the ntfy web page (`<server>/<topic>`) and the phone app.
+It reads ntfy's JSON stream (`GET <server>/<topic>/json`), renders structured events as the same human lines, and reconnects with a backoff from 1 s to 30 s. `--no-color` (or `NO_COLOR`) turns colors off; a pipe to a file gets plain text. The same topic shows in the ntfy web page (`<server>/<topic>`) and the phone app.
 
 ### On a gateway (remote magpies)
 
@@ -154,7 +186,7 @@ The plugin has a page in magpie's sidebar (Plugins group): add, edit and pause c
   "lang": "en",                    // "en" or "zh"
   "screen": {                      // the status screen: every step of a running turn on an ntfy topic
     "enabled": false, "server": "", "topic": "", "token": "",
-    "heartbeatSeconds": 60, "showQuery": true, "showInputs": true
+    "heartbeatSeconds": 60, "showQuery": true, "showInputs": true, "format": "json"
   }
 }
 ```
