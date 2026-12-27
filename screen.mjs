@@ -129,8 +129,9 @@ export function createRenderer(opts = {}) {
     if (p.kind === "title") {
       // a session title names a conversation, not a step of a turn: it
       // never opens one, and is tagged only beside another open turn
-      if (open.has(p.turn)) open.set(p.turn, at)
-      const others = open.size - (open.has(p.turn) ? 1 : 0)
+      const isOpen = open.has(p.turn)
+      if (isOpen) open.set(p.turn, at)
+      const others = open.size - (isOpen ? 1 : 0)
       return formatMessage(m, { ...opts, label: others > 0 ? turnTag(p) : "" })
     }
     open.set(p.turn, at)

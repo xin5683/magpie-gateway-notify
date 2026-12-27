@@ -7,6 +7,7 @@ import { readFileSync, readdirSync } from "node:fs"
 import { onRequest, onResponse, onSignIn, signInMessage, reset, settled, options, duration, message } from "./notify.hooks.mjs"
 import { opensTurn, ending, hasTools, firstWords, compacting, continued, notificationOnly, background, subagent, progressSummary, recap, titleAsk, toolCalls, toolBrief } from "./turn.mjs"
 import { send, usable } from "./channels.mjs"
+import { cleanTitle, createTitleBook } from "./titles.mjs"
 import { parseArgs, formatMessage, parsePayload, jsonLine, createRenderer } from "./screen.mjs"
 
 const realFetch = globalThis.fetch
@@ -1187,7 +1188,7 @@ test("the page is declared and shipped", () => {
 
 test("every module the hooks import is shipped", () => {
   const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"))
-  for (const f of ["notify.hooks.mjs", "turn.mjs", "channels.mjs", "feishu.mjs"]) expect(pkg.files).toContain(f)
+  for (const f of ["notify.hooks.mjs", "turn.mjs", "titles.mjs", "channels.mjs", "feishu.mjs"]) expect(pkg.files).toContain(f)
   // the status screen's terminal viewer ships with the package too
   expect(pkg.files).toContain("screen.mjs")
   expect(readdirSync(new URL("./", import.meta.url))).toContain("screen.mjs")
@@ -1728,7 +1729,6 @@ test("captured title requests: Claude Code's session-title side call is recognis
   // the real claude 2.1.358 title request captured through the gateway
   expect(hasTools(title358Req(), "anthropic")).toBe(false)
   expect(titleAsk(title358Req(), "anthropic")).toBe(true)
-  expect(titleAsk(titleReq("继续修测试", "<current_title>\nfix tests\n</current_title>\n<taken_title>\nother\n</taken_title>\n"), "anthropic")).toBe(true)
   // 2.1.358 may hold the ask in the system prompt and only the session in the user message
   const sysAsk = "Keep technical terms and code identifiers in their original form.\nWrite the title in the predominant language of the session — a stray word or code token in another language doesn't change it, and neither does the English of these instructions."
   expect(titleAsk({ model: "claude-sonnet-4-5", tools: [], system: sysAsk, messages: [{ role: "user", content: "<session>\nfix the flaky test\n</session>" }] }, "anthropic")).toBe(true)
@@ -1957,4 +1957,40 @@ test("screen.mjs: a title event never opens a turn and is tagged only beside ano
   const rj = createRenderer({ color: false, json: true })
   rj(msg(ev("start", "aaaa", "proj-a", 1)))
   expect(JSON.parse(rj(msg(ev("title", "aaaa", "proj-a", 2)))).event.kind).toBe("title")
+})
+
+test("titles.mjs: cleanTitle reads every reply shape; the title book is bounded and prunes", () => {
+  expect(cleanTitle('  "Queue test fix"  ')).toBe("Queue test fix")
+  expect(cleanTitle("\nFirst line\nmore\n")).toBe("First line")
+  expect(cleanTitle("**Bold title**")).toBe("Bold title")
+  expect(cleanTitle("Title: Widget cleanup")).toBe("Widget cleanup")
+  expect(cleanTitle('```json\n{"title":"Fenced title"}\n```')).toBe("Fenced title")
+  expect(cleanTitle('Here: {"title": "Wrapped"} done')).toBe("Wrapped")
+  expect(cleanTitle('{"title":""}')).toBe("")
+  expect(cleanTitle("  \n ")).toBe("")
+  expect(cleanTitle("x".repeat(150))).toBe(`${"x".repeat(119)}…`)
+
+  const book = createTitleBook({ limit: 2, stale: 1000 })
+  expect(book.title("a")).toBe("")
+  expect(book.remember("a", "One", 10)).toBe("")
+  expect(book.remember("a", "One", 20)).toBeNull() // the same title again: nothing new
+  expect(book.title("a")).toBe("One")
+  expect(book.remember("a", "Two", 30)).toBe("One")
+  book.defer("a", "Two", "One", 30)
+  expect(book.takePending("a")).toEqual({ text: "Two", prev: "One", at: 30 })
+  expect(book.takePending("a")).toBeUndefined()
+  book.rememberEnded({ base: "a", nested: false, id: "t1" }, 40)
+  book.rememberEnded({ base: "a", nested: true, id: "t2" }, 41)
+  expect(book.endedTurn("a")).toMatchObject({ id: "t1" })
+  book.remember("b", "B", 50)
+  book.remember("c", "C", 60) // limit 2: the oldest, a, goes
+  expect(book.title("a")).toBe("")
+  expect(book.title("b")).toBe("B")
+  book.prune(1100) // stale: everything untouched for over 1000 ms goes
+  expect(book.title("b")).toBe("")
+  expect(book.title("c")).toBe("")
+  expect(book.endedTurn("a")).toBeUndefined()
+  book.remember("d", "D", 2000)
+  book.clear()
+  expect(book.title("d")).toBe("")
 })

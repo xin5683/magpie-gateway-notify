@@ -4,6 +4,22 @@
 // does the reply end it (the model answered without asking for a tool).
 
 const isObj = (v) => v !== null && typeof v === "object"
+const lastUser = (body) => Array.isArray(body?.messages) ? body.messages.at(-1) : undefined
+// the text parts of a content value (a string or an array of parts); a tool
+// result is never the conversation's own text
+const texts = (c) => typeof c === "string" ? [c]
+  : Array.isArray(c) ? c.flatMap((p) => typeof p === "string" ? [p] : isObj(p) && typeof p.text === "string" && p.type !== "tool_result" ? [p.text] : [])
+  : []
+const holds = (c, needles) => texts(c).some((t) => needles.some((n) => t.includes(n)))
+const resultTexts = (c) => Array.isArray(c) ? c.flatMap((p) => isObj(p) && p.type === "tool_result" ? texts(p.content) : []) : []
+const codexMeta = (body) => isObj(body?.client_metadata) ? body.client_metadata : {}
+
+// Codex's own blocks, sent with role "user" (from the codex binary). Its
+// first user message is always <environment_context>, the same for every
+// conversation in a folder, a subagent's too.
+const CODEX_CONTEXT = ["<environment_context>", "<user_instructions>", "# AGENTS.md instructions", "<INSTRUCTIONS>", "<subagent_notification>",
+  "<turn_aborted>", "<user_shell_command>", "<skill>", "<model_switch>", "<personality_spec>", "<collaboration_mode>", "<apps_instructions>"]
+const codexContext = (c) => { const t = texts(c); return t.length > 0 && t.every((x) => CODEX_CONTEXT.some((p) => x.trimStart().startsWith(p))) }
 
 // tools: the request offers the model tools. Side calls an agent makes on
 // its own (a title, a topic, a quota probe) usually offer none, and must
@@ -89,14 +105,6 @@ export function ending(reply, protocol) {
   }
 }
 
-// Codex's own blocks, sent with role "user" (from the codex binary). Its
-// first user message is always <environment_context>, the same for every
-// conversation in a folder, a subagent's too.
-const CODEX_CONTEXT = ["<environment_context>", "<user_instructions>", "# AGENTS.md instructions", "<INSTRUCTIONS>", "<subagent_notification>",
-  "<turn_aborted>", "<user_shell_command>", "<skill>", "<model_switch>", "<personality_spec>", "<collaboration_mode>", "<apps_instructions>"]
-const codexContext = (c) => { const t = texts(c); return t.length > 0 && t.every((x) => CODEX_CONTEXT.some((p) => x.trimStart().startsWith(p))) }
-const codexMeta = (body) => isObj(body?.client_metadata) ? body.client_metadata : {}
-
 // firstWords: what tells two conversations in one session apart (an agent
 // and the subagents it starts), and stays the same on every request of one
 // conversation: Codex's thread id (client_metadata.thread_id) when it sends
@@ -154,11 +162,6 @@ const CLAUDE_COMPACT = [
 const CLAUDE_CONTINUED = "This session is being continued from a previous conversation"
 const CODEX_COMPACT = ["You are performing a CONTEXT CHECKPOINT COMPACTION"]
 const CODEX_SUMMARY = "Another language model started to solve this problem"
-
-const texts = (c) => typeof c === "string" ? [c]
-  : Array.isArray(c) ? c.flatMap((p) => typeof p === "string" ? [p] : isObj(p) && typeof p.text === "string" && p.type !== "tool_result" ? [p.text] : [])
-  : []
-const holds = (c, needles) => texts(c).some((t) => needles.some((n) => t.includes(n)))
 
 // compacting: the request asks for the summary; it neither opens nor closes a turn
 export function compacting(body, protocol) {
@@ -253,6 +256,15 @@ export function recap(body, protocol) {
 // reply is a message with end_turn whose text is {"title":"…"}.
 const TITLE_ASK = "Write the title in the predominant language of the session"
 const TITLE_NAMING = "You are naming a coding session"
+const TITLE_SESSION = /<session>[\s\S]*<\/session>/
+// the title the session already has, and another open session's title
+const TITLE_TAGS = [/<current_title>[\s\S]*<\/current_title>/, /<taken_title>[\s\S]*<\/taken_title>/]
+
+// the system prompt's text: a string or an array of text parts
+const systemText = (body) => !isObj(body) ? ""
+  : typeof body.system === "string" ? body.system
+  : Array.isArray(body.system) ? body.system.map((p) => typeof p === "string" ? p : isObj(p) && typeof p.text === "string" ? p.text : "").join("\n")
+  : ""
 
 // titleAsk: the request asks Claude Code's model for the session's title;
 // it neither opens nor closes a turn (it has no tools, as progressSummary
@@ -264,11 +276,10 @@ export function titleAsk(body, protocol) {
   if (protocol !== "anthropic" || hasTools(body, protocol)) return false
   const t = firstWords(body, protocol)
   if (!t) return false
-  const sys = body === null || typeof body !== "object" ? "" : typeof body.system === "string" ? body.system
-    : Array.isArray(body.system) ? body.system.map((p) => typeof p === "string" ? p : typeof p?.text === "string" ? p.text : "").join("\n") : ""
+  const sys = systemText(body)
   const all = sys ? `${sys}\n${t}` : t
-  if (!/<session>[\s\S]*<\/session>/.test(all)) return false
-  return all.includes(TITLE_ASK) || all.includes(TITLE_NAMING) || /<current_title>[\s\S]*<\/current_title>/.test(all) || /<taken_title>[\s\S]*<\/taken_title>/.test(all)
+  if (!TITLE_SESSION.test(all)) return false
+  return all.includes(TITLE_ASK) || all.includes(TITLE_NAMING) || TITLE_TAGS.some((re) => re.test(all))
 }
 
 // Claude Code's background agents. The Agent tool can return at once ("Async
@@ -294,9 +305,6 @@ const INTERIM = [
   "This agent stopped with background work of its own still running",
   "The agent is being resumed with them and will notify again",
 ]
-
-const lastUser = (body) => Array.isArray(body?.messages) ? body.messages.at(-1) : undefined
-const resultTexts = (c) => Array.isArray(c) ? c.flatMap((p) => isObj(p) && p.type === "tool_result" ? texts(p.content) : []) : []
 
 // notificationOnly: the newest user message is Claude Code's notification
 // that a background task stopped, with nothing the user typed. Other

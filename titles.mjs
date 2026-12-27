@@ -1,0 +1,94 @@
+// Claude Code's session title. The side request (turn.mjs titleAsk) asks the
+// model to name the conversation; its reply is the title — claude 2.1.358 asks
+// for JSON ({"title":"…"}, sometimes fenced), earlier versions get a plain
+// line; cleanTitle reads either. A title belongs to the session, not to a
+// turn, so the hooks keep it per session in a small bounded book:
+//   - the session's current title, carried by every later event
+//   - a title that replied before the session's first turn reached the hooks,
+//     published right after that turn's start
+//   - the last top-level turn that ended in the session, so a title replying
+//     after the turn ended still goes out under its id and seq
+
+const TITLE_MAX = 120
+
+// the JSON object claude 2.1.358 asks for: plain, fenced, or with a word or
+// two around it (a preamble, a trailing note)
+function titleFromJson(text) {
+  let t = text.trim()
+  const fence = t.match(/^```[\w-]*\s*([\s\S]*?)\s*```$/)
+  if (fence) t = fence[1].trim()
+  if (!t.startsWith("{") || !t.endsWith("}")) {
+    const m = t.match(/\{[\s\S]*\}/)
+    if (!m) return null
+    t = m[0]
+  }
+  try {
+    const j = JSON.parse(t)
+    if (typeof j?.title === "string") return j.title
+  } catch {}
+  return null
+}
+
+// cleanTitle: the title out of the model's reply, on one line and cut to
+// TITLE_MAX characters (… at the end); "" when the reply says nothing.
+export function cleanTitle(raw) {
+  const text = String(raw ?? "").replace(/\r/g, "").trim()
+  const j = titleFromJson(text)
+  const s = j !== null ? j : (text.split("\n").map((l) => l.trim()).find(Boolean) ?? "")
+  let out = s.replace(/\s+/g, " ")
+  // the wrapping quotes, backticks or emphasis a model often puts around it
+  for (let i = 0; i < 3; i++) {
+    const m = out.match(/^(["'`“”‘’「」『』]+)([\s\S]*?)(["'`“”‘’「」『』]+)$/)
+    if (!m || !m[2].trim()) break
+    out = m[2].trim()
+  }
+  out = out.replace(/^\*\*([\s\S]*)\*\*$/, "$1").trim()
+  out = out.replace(/^(?:session\s+)?title\s*[:：]\s*/i, "").trim()
+  out = out.replace(/\s+/g, " ").trim()
+  return out.length > TITLE_MAX ? `${out.slice(0, TITLE_MAX - 1)}…` : out
+}
+
+// createTitleBook: the hooks' per-session title memory. Each table keeps at
+// most `limit` entries (the oldest goes) and drops entries untouched for
+// `stale` ms; clear() forgets everything.
+export function createTitleBook({ limit = 500, stale = 24 * 3600 * 1000 } = {}) {
+  const titles = new Map()  // base -> { text, at }
+  const pending = new Map() // base -> { text, prev, at }
+  const ended = new Map()   // base -> { turn, at }
+  const keep = (map, key, value) => {
+    map.delete(key)
+    map.set(key, value)
+    while (map.size > limit) map.delete(map.keys().next().value)
+  }
+  return {
+    // the session's latest title; "" before its first
+    title: (base) => titles.get(base)?.text ?? "",
+    // record a new title; answers the previous one, or null when the title
+    // is the one already known (nothing new to publish)
+    remember(base, text, at) {
+      const prev = titles.get(base)?.text ?? ""
+      if (prev === text) return null
+      keep(titles, base, { text, at })
+      pending.delete(base)
+      return prev
+    },
+    // hold a title that has no turn to go out under yet, for the next start
+    defer: (base, text, prev, at) => keep(pending, base, { text, prev, at }),
+    // the held title, if any; taken once
+    takePending(base) {
+      const p = pending.get(base)
+      if (p) pending.delete(base)
+      return p
+    },
+    // the last top-level turn that ended in the session
+    rememberEnded(snap, at) {
+      if (snap?.base && !snap.nested) keep(ended, snap.base, { turn: snap, at })
+    },
+    endedTurn: (base) => ended.get(base)?.turn,
+    // drop entries untouched for `stale` ms
+    prune(t) {
+      for (const m of [titles, pending, ended]) for (const [k, v] of m) if (t - v.at > stale) m.delete(k)
+    },
+    clear() { titles.clear(); pending.clear(); ended.clear() },
+  }
+}
