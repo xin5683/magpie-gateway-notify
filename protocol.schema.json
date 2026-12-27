@@ -8,7 +8,7 @@
   "properties": {
     "v": { "const": 1, "description": "协议版本，固定为 1" },
     "kind": {
-      "enum": ["start", "tool", "resume", "waiting", "heartbeat", "done", "failed"],
+      "enum": ["start", "title", "tool", "resume", "waiting", "heartbeat", "done", "failed"],
       "description": "事件类型"
     },
     "seq": { "type": "integer", "minimum": 1, "description": "回合内事件序号，同一 turn 内严格递增" },
@@ -24,6 +24,8 @@
     "title": { "type": "string", "description": "可读标题，与信封 title 相同" },
     "text": { "type": "string", "description": "可读正文（format: text 时的 message）；可能为 \"\"" },
     "query": { "type": "string", "description": "start：用户提问（showQuery 开时，≤400 字符）；heartbeat：用户提问（showQuery 开时，≤200 字符）" },
+    "sessionTitle": { "type": "string", "description": "会话标题（Claude Code 自动生成的会话名）：title 事件里是新标题；已知标题的会话，其所有事件都带最近的标题。showQuery 关时不采集，字段不出现" },
+    "previousTitle": { "type": "string", "description": "title 专用：标题被更新时的上一个标题（首次生成或标题未变时不出现）" },
     "restarted": { "const": true, "description": "start 专用：用户新消息重启了仍在运行的回合（同一 turn，seq 继续）" },
     "tools": { "type": "array", "items": { "type": "string" }, "description": "tool：去重后的工具名；resume：每次调用的工具名（重复保留）" },
     "count": { "type": "integer", "minimum": 1, "description": "tool 专用：本次回复的工具调用总数" },
@@ -49,6 +51,10 @@
     "excerpt": { "type": "string", "description": "done / failed：最终回答摘要（includeText 开且有文本时出现）" }
   },
   "allOf": [
+    {
+      "if": { "properties": { "kind": { "const": "title" } }, "required": ["kind"] },
+      "then": { "required": ["sessionTitle"] }
+    },
     {
       "if": { "properties": { "kind": { "const": "tool" } }, "required": ["kind"] },
       "then": { "required": ["tools", "count", "calls"] }

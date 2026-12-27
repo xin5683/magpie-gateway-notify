@@ -126,6 +126,13 @@ export function createRenderer(opts = {}) {
     if (!p || typeof p.turn !== "string" || !p.turn) return formatMessage(m, opts)
     const at = Number.isFinite(p.time) ? p.time : Date.now()
     for (const [id, t] of open) if (at - t > QUIET) open.delete(id)
+    if (p.kind === "title") {
+      // a session title names a conversation, not a step of a turn: it
+      // never opens one, and is tagged only beside another open turn
+      if (open.has(p.turn)) open.set(p.turn, at)
+      const others = open.size - (open.has(p.turn) ? 1 : 0)
+      return formatMessage(m, { ...opts, label: others > 0 ? turnTag(p) : "" })
+    }
     open.set(p.turn, at)
     const out = formatMessage(m, { ...opts, label: open.size > 1 ? turnTag(p) : "" })
     if (p.kind === "done" || p.kind === "failed") open.delete(p.turn)

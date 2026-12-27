@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test"
 import { createHmac } from "node:crypto"
 import { readFileSync, readdirSync } from "node:fs"
 import { onRequest, onResponse, onSignIn, signInMessage, reset, settled, options, duration, message } from "./notify.hooks.mjs"
-import { opensTurn, ending, hasTools, firstWords, compacting, continued, notificationOnly, background, subagent, progressSummary, recap, toolCalls, toolBrief } from "./turn.mjs"
+import { opensTurn, ending, hasTools, firstWords, compacting, continued, notificationOnly, background, subagent, progressSummary, recap, titleAsk, toolCalls, toolBrief } from "./turn.mjs"
 import { send, usable } from "./channels.mjs"
 import { parseArgs, formatMessage, parsePayload, jsonLine, createRenderer } from "./screen.mjs"
 
@@ -1202,14 +1202,18 @@ test("the status screen protocol is documented, shipped and matches the events",
   const schema = JSON.parse(readFileSync(new URL("./protocol.schema.json", import.meta.url), "utf8"))
   expect(schema.$schema).toContain("2020-12")
   expect(schema.properties.v.const).toBe(1)
-  expect(schema.properties.kind.enum).toEqual(["start", "tool", "resume", "waiting", "heartbeat", "done", "failed"])
+  expect(schema.properties.kind.enum).toEqual(["start", "title", "tool", "resume", "waiting", "heartbeat", "done", "failed"])
   expect(schema.required).toEqual(expect.arrayContaining(["v", "kind", "seq", "time", "turn", "agent", "agentName", "model", "project", "cwd", "via", "session", "title", "text"]))
   // every kind-specific field named in the protocol has a definition
-  for (const f of ["query", "restarted", "tools", "count", "calls", "tool", "elapsedMs", "seconds", "background", "state", "ok", "excerpt"]) expect(schema.properties).toHaveProperty(f)
+  for (const f of ["query", "sessionTitle", "previousTitle", "restarted", "tools", "count", "calls", "tool", "elapsedMs", "seconds", "background", "state", "ok", "excerpt"]) expect(schema.properties).toHaveProperty(f)
+  // the title kind requires sessionTitle
+  const titleRule = schema.allOf.find((r) => r.if?.properties?.kind?.const === "title")
+  expect(titleRule.then.required).toEqual(["sessionTitle"])
   // the human doc covers every kind the schema allows
   const doc = readFileSync(new URL("./PROTOCOL.md", import.meta.url), "utf8")
   for (const k of schema.properties.kind.enum) expect(doc).toContain("`" + k + "`")
   for (const f of schema.required) expect(doc).toContain("`" + f + "`")
+  for (const f of ["sessionTitle", "previousTitle"]) expect(doc).toContain("`" + f + "`")
 })
 
 // ---- claude 2.1.330: progress summaries written from short notes ----
@@ -1691,4 +1695,209 @@ test("screen.mjs reads structured events, prints them as lines, and --json as ND
   expect(JSON.parse(formatMessage(plain, { color: false, json: true }))).toMatchObject({ id: "p", message: "hello\nworld" })
   expect(formatMessage({ event: "keepalive" }, { color: false, json: true })).toBe("")
   expect(parseArgs(["--json", "-t", "x"], {}).json).toBe(true)
+})
+
+// ---- Claude Code's automatic session title (a side request without tools) ----
+const titleReply = (text) => ({ type: "message", role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text }] })
+// the claude 2.1.358 wording: <current_title> / <taken_title> around the same ask
+const titleReq = (words, extra = "") => ({
+  model: "claude-sonnet-4-5", stream: true, tools: [],
+  messages: [{ role: "user", content: `<session>\n${words}\n</session>\n\n${extra}Keep technical terms and code identifiers in their original form.\nWrite the title in the predominant language of the session — a stray word or code token in another language doesn't change it, and neither does the English of these instructions.` }],
+})
+
+test("captured title requests: Claude Code's session-title side call is recognised", () => {
+  for (const n of ["agent-queued-01", "agent-queued-05"]) {
+    const f = fx(n)
+    expect(hasTools(f.body, "anthropic")).toBe(false)
+    expect(titleAsk(f.body, "anthropic")).toBe(true)
+    expect(ending(f.reply, "anthropic")).toEqual({ done: true, text: "Title" })
+  }
+  expect(titleAsk(titleReq("继续修测试", "<current_title>\nfix tests\n</current_title>\n<taken_title>\nother\n</taken_title>\n"), "anthropic")).toBe(true)
+  // not the title ask: a turn, other side calls, other protocols, tools present
+  expect(titleAsk(aUser, "anthropic")).toBe(false)
+  expect(titleAsk({ model: "m", messages: [{ role: "user", content: "title this" }] }, "anthropic")).toBe(false)
+  expect(titleAsk({ model: "m", tools: [], messages: [{ role: "user", content: "<session>\nx\n</session>" }] }, "anthropic")).toBe(false)
+  expect(titleAsk(titleReq("hi"), "chat")).toBe(false)
+  expect(titleAsk({ ...titleReq("hi"), tools }, "anthropic")).toBe(false)
+  expect(titleAsk(cc("agent-progress-04").body, "anthropic")).toBe(false) // progress summary
+  expect(titleAsk(c330("agent-notes-04").body, "anthropic")).toBe(false) // notes-based progress summary
+})
+
+test("status screen: Claude Code's automatic session title is published, then carried by later events", async () => {
+  const o = scrJson()
+  const f1 = fx("agent-queued-01")
+  const base = { session: f1.session, cwd: "/work/ledger", options: o }
+  const cT = ctx("anthropic", base)
+  const cM = ctx("anthropic", { ...base, query: "make the queue test pass" })
+  onRequest(f1.body, cT) // the captured title request: opens no turn, sends nothing yet
+  await settled()
+  expect(payloads()).toHaveLength(0)
+  onRequest(aUser, cM)
+  await settled()
+  expect(payloads()).toHaveLength(1)
+  onResponse(titleReply('\n  "Queue test fix"  \n\nExplanation follows.'), cT)
+  await settled()
+  let ev = payloads()
+  expect(ev).toHaveLength(2)
+  expect(ev[0]).toMatchObject({ kind: "start", seq: 1, session: f1.session, project: "ledger" })
+  expect("sessionTitle" in ev[0]).toBe(false)
+  expect(ev[1]).toMatchObject({
+    kind: "title", seq: 2, turn: ev[0].turn, session: f1.session, project: "ledger", cwd: "/work/ledger",
+    agent: "claude", agentName: "Claude Code", model: "claude-opus",
+    sessionTitle: "Queue test fix", title: "🏷️ Queue test fix · ledger", text: "Session title: Queue test fix",
+  })
+  expect(ev[1].previousTitle).toBeUndefined()
+  const env = scrCalls()
+  expect(env[1]).toMatchObject({ topic: "magpie-claude-status", title: "🏷️ Queue test fix · ledger", priority: 2, tags: ["label"] })
+  expect(JSON.parse(env[1].message).sessionTitle).toBe("Queue test fix")
+  // the tool event and everything after it carry the session title
+  onResponse(aBash, cM)
+  await settled()
+  ev = payloads()
+  expect(ev[2]).toMatchObject({ kind: "tool", seq: 3, turn: ev[0].turn, tools: ["Bash"], sessionTitle: "Queue test fix", title: "🔧 Bash · ledger" })
+  // asked again, same title: nothing new
+  const cT2 = ctx("anthropic", base)
+  onRequest(titleReq("make the queue test pass", "<current_title>\nQueue test fix\n</current_title>\n"), cT2)
+  onResponse(titleReply("Queue test fix"), cT2)
+  await settled()
+  expect(payloads()).toHaveLength(ev.length)
+  // a different title: previousTitle, and later events say the new one
+  const cT3 = ctx("anthropic", base)
+  onRequest(titleReq("and show the diff too"), cT3)
+  onResponse(titleReply("**Queue test fix and diff**"), cT3)
+  await settled()
+  ev = payloads()
+  expect(ev.at(-1)).toMatchObject({
+    kind: "title", seq: 4, turn: ev[0].turn, sessionTitle: "Queue test fix and diff", previousTitle: "Queue test fix",
+    title: "🏷️ Queue test fix and diff · ledger", text: "Session title: Queue test fix and diff\nPrevious title: Queue test fix",
+  })
+  const cM2 = ctx("anthropic", base)
+  clock += 1_000
+  onRequest(aResult, cM2)
+  onResponse(aFinal, cM2)
+  await settled()
+  ev = payloads()
+  expect(ev.slice(-2).map((e) => e.kind)).toEqual(["resume", "done"])
+  expect(ev.at(-1)).toMatchObject({ kind: "done", seq: 6, turn: ev[0].turn, sessionTitle: "Queue test fix and diff" })
+})
+
+test("status screen: a title replying after its turn ended goes out under that turn, and the next turn shows it", async () => {
+  const o = { ...scrJson(), lang: "zh" }
+  const cM = ctx("anthropic", { session: "sess-end", cwd: "/work/ledger", options: o, query: "quick question" })
+  onRequest(aUser, cM); onResponse(aFinal, cM); await settled()
+  let ev = payloads()
+  expect(ev.map((e) => e.kind)).toEqual(["start", "done"])
+  expect("sessionTitle" in ev[0]).toBe(false)
+  const cT = ctx("anthropic", { session: "sess-end", cwd: "/work/ledger", options: o })
+  onRequest(titleReq("quick question"), cT); onResponse(titleReply("快速提问"), cT); await settled()
+  ev = payloads()
+  expect(ev).toHaveLength(3)
+  expect(ev[2]).toMatchObject({
+    kind: "title", turn: ev[0].turn, seq: 3, session: "sess-end", project: "ledger",
+    sessionTitle: "快速提问", title: "🏷️ 快速提问 · ledger", text: "会话标题: 快速提问",
+  })
+  expect(scrCalls()[2]).toMatchObject({ title: "🏷️ 快速提问 · ledger", tags: ["label"] })
+  // next turn in the same session: new id, seq 1, and the start names the title
+  const cM2 = ctx("anthropic", { session: "sess-end", cwd: "/work/ledger", options: o, query: "next" })
+  clock += 5_000
+  onRequest(aUser, cM2); onResponse(aFinal, cM2); await settled()
+  const next = payloads().slice(3)
+  expect(next[0]).toMatchObject({
+    kind: "start", seq: 1, sessionTitle: "快速提问", title: "▶ Claude Code · ledger",
+    text: "模型: claude-opus\n会话标题: 快速提问\n\nnext",
+  })
+  expect(next[0].turn).not.toBe(ev[0].turn)
+  expect(next[1]).toMatchObject({ kind: "done", seq: 2, sessionTitle: "快速提问", title: "✅ Claude Code 完成 · ledger" })
+})
+
+test("status screen: a title that replies before its session's first turn waits for the start", async () => {
+  const o = scrJson()
+  const cT = ctx("anthropic", { session: "sess-early", cwd: "", options: o })
+  onRequest(titleReq("hello"), cT)
+  onResponse(titleReply("Greeting"), cT)
+  await settled()
+  expect(calls).toHaveLength(0)
+  const cM = ctx("anthropic", { session: "sess-early", cwd: "/work/ledger", options: o, query: "hello" })
+  onRequest(aUser, cM)
+  await settled()
+  const ev = payloads()
+  expect(ev.map((e) => e.kind)).toEqual(["start", "title"])
+  expect(ev[0]).toMatchObject({ kind: "start", seq: 1, sessionTitle: "Greeting", text: "Model: claude-opus\nSession title: Greeting\n\nhello" })
+  expect(ev[1]).toMatchObject({ kind: "title", seq: 2, turn: ev[0].turn, sessionTitle: "Greeting", title: "🏷️ Greeting · ledger" })
+})
+
+test("status screen: a title request without a session id joins the one busy turn of its agent", async () => {
+  const o = scrJson()
+  const cM = ctx("anthropic", { session: "sess-nohdr", cwd: "/work/ledger", options: o, query: "fix" })
+  onRequest(aUser, cM)
+  await settled()
+  const cT = ctx("anthropic", { session: "", cwd: "", options: o })
+  onRequest(titleReq("fix"), cT)
+  onResponse(titleReply("The fix"), cT)
+  await settled()
+  const ev = payloads()
+  expect(ev.map((e) => e.kind)).toEqual(["start", "title"])
+  expect(ev[1]).toMatchObject({ kind: "title", turn: ev[0].turn, seq: 2, session: "sess-nohdr", project: "ledger", sessionTitle: "The fix" })
+})
+
+test("status screen: showQuery off leaves the title out; failed, empty or subagent titles send nothing; long ones are cut", async () => {
+  const o = scrJson({ showQuery: false })
+  const cT = ctx("anthropic", { session: "sess-q", cwd: "/work/ledger", options: o })
+  onRequest(titleReq("secret"), cT)
+  expect(cT.state.notify).toBeUndefined()
+  onResponse(titleReply("Secret title"), cT)
+  const cM = ctx("anthropic", { session: "sess-q", cwd: "/work/ledger", options: o, query: "secret" })
+  onRequest(aUser, cM); onResponse(aFinal, cM); await settled()
+  let ev = payloads()
+  expect(ev.map((e) => e.kind)).toEqual(["start", "done"])
+  expect(ev.every((e) => !("sessionTitle" in e))).toBe(true)
+  expect(ev[0].text).not.toContain("Session title")
+  // with the screen on: a failed reply, an empty reply and a subagent's session send nothing
+  reset(() => clock, fakeTimers); calls = []
+  const o2 = scrJson()
+  const cM2 = ctx("anthropic", { session: "sess-t", cwd: "/work/ledger", options: o2 })
+  onRequest(aUser, cM2); await settled()
+  const fail = ctx("anthropic", { session: "sess-t", cwd: "/work/ledger", options: o2 })
+  onRequest(titleReq("x"), fail); onResponse(null, { ...fail, success: false }); await settled()
+  const empty = ctx("anthropic", { session: "sess-t", cwd: "/work/ledger", options: o2 })
+  onRequest(titleReq("x"), empty); onResponse(titleReply("  \n  "), empty); await settled()
+  const sub = ctx("anthropic", { session: "sess-t", cwd: "/work/ledger", options: o2, kind: "subagent" })
+  onRequest(titleReq("x"), sub)
+  expect(sub.state.notify).toBeUndefined()
+  expect(payloads().map((e) => e.kind)).toEqual(["start"])
+  // a long title is cut to 120 characters (… at the end)
+  const cL = ctx("anthropic", { session: "sess-t", cwd: "/work/ledger", options: o2 })
+  onRequest(titleReq("x"), cL); onResponse(titleReply("x".repeat(150)), cL); await settled()
+  expect(payloads().at(-1)).toMatchObject({ kind: "title", seq: 2, sessionTitle: `${"x".repeat(119)}…` })
+})
+
+test("a Claude Code title request without the screen changes nothing", async () => {
+  const f = fx("agent-queued-01")
+  const c = await exchange("anthropic", f.body, f.reply, { session: f.session })
+  expect(c.state.notify).toBeUndefined()
+  expect(calls).toHaveLength(0)
+})
+
+test("screen.mjs: a title event never opens a turn and is tagged only beside another open turn", () => {
+  const ev = (kind, turn, project, seq, at = 0) => ({ v: 1, kind, seq, time: 1_700_000_000_000 + at, turn, session: `s-${turn}`, project, agentName: "Claude Code", agent: "claude", title: `${kind} ${turn}`, text: kind })
+  const msg = (p) => ({ id: `${p.turn}-${p.seq}-${p.kind}`, time: 1_700_000_000, event: "message", topic: "scr", title: p.title, message: JSON.stringify(p), priority: 2, tags: [] })
+  const r = createRenderer({ color: false })
+  // a title for a turn that is not open opens nothing and is not tagged
+  expect(r(msg(ev("title", "aaaa", "proj-a", 4)))).not.toContain("[proj-a#aaaa]")
+  expect(r(msg(ev("title", "aaaa", "proj-a", 5)))).toMatch(/• title aaaa\n/)
+  expect(r(msg(ev("start", "bbbb", "proj-b", 1)))).not.toContain("[proj-b#bbbb]") // aaaa did not stay open
+  r(msg(ev("start", "cccc", "proj-c", 1)))
+  // a title for an open turn while two are open is tagged
+  expect(r(msg(ev("title", "bbbb", "proj-b", 2)))).toMatch(/• \[proj-b#bbbb\] title bbbb\n/)
+  // a title for a closed turn beside an open one is tagged with its own turn
+  expect(r(msg(ev("title", "zzzz", "proj-z", 1)))).toMatch(/• \[proj-z#zzzz\] title zzzz\n/)
+  // back to one open turn: its title is untagged, and closing it ends the turn
+  r(msg(ev("done", "cccc", "proj-c", 3)))
+  expect(r(msg(ev("title", "bbbb", "proj-b", 3)))).not.toContain("[proj-b#bbbb]")
+  r(msg(ev("done", "bbbb", "proj-b", 4)))
+  expect(r(msg(ev("title", "aaaa", "proj-a", 6)))).not.toContain("[proj-a#aaaa]") // closed and alone
+  // --json output is untouched
+  const rj = createRenderer({ color: false, json: true })
+  rj(msg(ev("start", "aaaa", "proj-a", 1)))
+  expect(JSON.parse(rj(msg(ev("title", "aaaa", "proj-a", 2)))).event.kind).toBe("title")
 })

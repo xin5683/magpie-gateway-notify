@@ -4,11 +4,12 @@
 
 ## 1. 能力总览（能收到什么）
 
-这个状态屏幕能提供的能力，就是下面 7 种事件。一次模型运行（一个**回合**）从 `start` 开始，中途按实际情况穿插 `tool` / `resume` / `waiting` / `heartbeat`，最后以 `done` 或 `failed` 结束：
+这个状态屏幕能提供的能力，就是下面 8 种事件。一次模型运行（一个**回合**）从 `start` 开始，中途按实际情况穿插 `tool` / `resume` / `waiting` / `heartbeat`，最后以 `done` 或 `failed` 结束；Claude Code 自动为会话生成或更新标题时，还会随时插入一条 `title`（会话级事件，见 §5）：
 
 | 能力（`kind`） | 什么时候提交 | 能拿到什么 |
 |---|---|---|
 | `start` 回合开始 | 用户的话到达模型时；运行中被用户的新消息重启时也会再发一条（带 `restarted: true`） | 哪个 agent（`agent` / `agentName`）、模型 `model`、项目和目录（`project` / `cwd`）、来源电脑 `via`、会话 `session`、回合 `turn`、用户提问 `query`（`showQuery` 可关） |
+| `title` 会话标题 | Claude Code 自动为会话生成或更新标题时；会话级事件，可穿插在回合任意位置；标题没变不重复发 | 新标题 `sessionTitle`、更新前的标题 `previousTitle`（仅标题变化时出现） |
 | `tool` 请求工具 | 模型回复里要调用工具时 | 工具名 `tools`、调用数 `count`、每次调用的 `{ name, brief }`（`brief` 是入参摘要，`showInputs` 可关） |
 | `resume` 继续思考 | 工具执行完、结果回到模型时 | 刚完成的工具 `tool` / `tools` 及执行耗时 `elapsedMs` / `seconds` |
 | `waiting` 等待后台代理 | 主回复结束，但 Claude Code 启动的后台代理还在运行 | 仍在运行的后台代理数量 `background` |
@@ -22,15 +23,16 @@
 start (seq 1) → tool (2) → resume (3) → tool (4) → resume (5) → … → done (n)
                        ↘ waiting（等后台代理）↗（主对话恢复后继续）
 回合安静超过 heartbeatSeconds 时，任意位置穿插 heartbeat (2, 3, …)
+会话标题生成或更新时，任意位置穿插 title（通常紧跟 start）
 ```
 
-每条事件都附带同样的上下文，不需要自己拼：`turn`（回合 id）、`seq`（回合内序号）、`time`（毫秒时间）、`agent` / `agentName`、`model`、`project` / `cwd`、`via`（来源电脑）、`session`，以及可读的 `title` / `text`。字段细节见 §4、§5。
+每条事件都附带同样的上下文，不需要自己拼：`turn`（回合 id）、`seq`（回合内序号）、`time`（毫秒时间）、`agent` / `agentName`、`model`、`project` / `cwd`、`via`（来源电脑）、`session`，已知会话标题时还会带上 `sessionTitle`，以及可读的 `title` / `text`。字段细节见 §4、§5。
 
 **不提交的内容**（设计上刻意排除）：
 
-- 子代理（subagent）内部的步骤；无工具的旁路请求（标题、摘要、探测）；上下文压缩（compaction）摘要；会话 recap。
+- 子代理（subagent）内部的步骤；无工具的旁路请求（进度摘要、recap、探测等；Claude Code 的会话标题请求例外，会发成 `title` 事件）；上下文压缩（compaction）摘要；会话 recap。
 - 模型回答正文：默认只发元数据；`includeText` 开启时仅在 `done` / `failed` 里带一段 `excerpt`。
-- 用户提问与工具入参：`showQuery` / `showInputs` 关闭后，相应字段不出现或为空串（见 §7）。
+- 用户提问、会话标题与工具入参：`showQuery` / `showInputs` 关闭后，相应字段不出现或为空串（`showQuery: false` 同时不采集会话标题，见 §7）。
 
 **前提与边界**：
 
@@ -85,7 +87,7 @@ const event = JSON.parse(envelope.message)   // 结构化事件
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `v` | integer | 协议版本，固定为 `1`。消费端应忽略不认识的字段；遇到不认识的 `v` 可以拒绝处理 |
-| `kind` | string | 事件类型：`start`、`tool`、`resume`、`waiting`、`heartbeat`、`done`、`failed`（§5） |
+| `kind` | string | 事件类型：`start`、`title`、`tool`、`resume`、`waiting`、`heartbeat`、`done`、`failed`（§5） |
 | `seq` | integer ≥ 1 | 回合内事件序号：1、2、3……同一 `turn` 内严格递增 |
 | `time` | integer | 事件发生时间，**毫秒**（Unix 时间戳） |
 | `turn` | string | 回合 id（不透明字符串，如 `"ghux97"`）：同一回合所有事件相同；下一次运行开始会换新 id |
@@ -96,8 +98,9 @@ const event = JSON.parse(envelope.message)   // 结构化事件
 | `cwd` | string | agent 的工作目录；没有时为 `""` |
 | `via` | string[] | 请求经过的电脑列表，agent 所在电脑在前（如 `["xinhe-pc"]`）；agent 就跑在网关本机时为 `[]` |
 | `session` | string | magpie 传递的会话 id；没有时为 `""`（此时按 agent + 目录归并回合） |
+| `sessionTitle` | string | **可选**：该会话的标题（Claude Code 自动为会话生成的名字）。只在已知该会话标题时出现：`title` 事件里是新标题，之后该会话的所有事件都带最近的标题。`showQuery: false` 时不采集，字段始终不出现 |
 | `title` | string | 可读标题（与 `envelope.title` 相同；以 ` · <project>` 结尾，没有项目时不加） |
-| `text` | string | 可读正文（`format: "text"` 时的 `message`）；可能为 `""` |
+| `text` | string | 可读正文（`format: "text"` 时的 `message`）；可能为 `""` 或某些事件没有 |
 
 **回合（turn）与 `seq` 规则**：
 
@@ -105,14 +108,15 @@ const event = JSON.parse(envelope.message)   // 结构化事件
 - 上一回合结束后，用户再发消息 → **新的 `turn` id，`seq` 从 1 重新开始**。
 - 上一回合**仍在运行**时用户又发了新消息（打断重启）→ **`turn` id 不变，`seq` 继续递增**，插件会补发一条带 `restarted: true` 的 `start` 事件，之后所有 `elapsedMs`/`seconds` 从这条新消息起算。
 - 上下文压缩（compaction）不改变 `turn` id。
+- `title` 事件属于会话（`session`），不属于某个回合步骤，它不开启也不结束回合：标题回复时该会话有进行中的回合，就按该回合的 `seq` 递增发出（通常在 `start` 之后）；该回合已结束，则沿用该回合的 `turn` id，`seq` 在原值上继续递增（可能出现在 `done`/`failed` 之后）；该会话还没有任何回合时，等下一回合的 `start`（seq 1）发出后立即以 seq 2 发出。同一回合里只要出现 `title`，它照样参与该 `turn` 的 `seq` 严格递增。
 
 ## 5. 事件类型（kind）
 
-`kind` 共 7 种。每种自己的字段只出现在该种事件里（`tools`、`tool`、`query`、`elapsedMs`、`seconds` 会在多种事件中复用）。
+`kind` 共 8 种。每种自己的字段只出现在该种事件里（`tools`、`tool`、`query`、`elapsedMs`、`seconds`、`sessionTitle` 会在多种事件中复用）。
 
 ### `start` — 回合开始
 
-第一个请求到达模型时发出（你的话进入模型），或运行中的回合被你的新消息重启时发出。嵌套子代理、无工具的旁路请求（标题、摘要、探测）、压缩摘要、recap 都不发。
+第一个请求到达模型时发出（你的话进入模型），或运行中的回合被你的新消息重启时发出。嵌套子代理、无工具的旁路请求（摘要、探测等；会话标题单独发 `title`）、压缩摘要、recap 都不发。
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
@@ -123,6 +127,26 @@ const event = JSON.parse(envelope.message)   // 结构化事件
 
 ```json
 {"v":1,"kind":"start","seq":1,"time":1798338414100,"turn":"ghux97","agent":"claude","agentName":"Claude Code","model":"anthropic/deepseek-v4.1-flash-1214","project":"magpie-gateway-notify","cwd":"E:\\work\\Magpie_custom\\magpie-gateway-notify","via":["xinhe-pc"],"session":"098fd0b1-2619-4519-a73b-071edf8ace4c","query":"用 Bash 执行 echo structured-ok","title":"▶ Claude Code · magpie-gateway-notify","text":"模型: anthropic/deepseek-v4.1-flash-1214\n来源: xinhe-pc\n\n用 Bash 执行 echo structured-ok"}
+```
+
+### `title` — 会话标题
+
+Claude Code 运行过程中会自动给会话起标题（开场时一次，之后随对话主题变化再更新）。它用一个不带工具的小请求问模型要标题，插件捕捉这次请求的回复并发出 `title` 事件：
+
+- **首次生成**标题时发一条；之后标题被改成不同的内容时再发一条（带 `previousTitle`）。Claude Code 再次询问但得到相同标题时不重复发。
+- 属于会话（`session`），不是回合步骤：不开启也不结束回合，可能穿插在回合的任意位置（通常紧跟 `start`），也可能在回合 `done` 之后才到（见 §4 的规则）。
+- 发出后，该会话之后的所有事件都带 `sessionTitle` 字段；同一会话的新回合 `start` 的正文里也会列出会话标题。
+- `previousTitle`、标题回复失败、回复为空、或 `screen.showQuery` 为 `false` 时不发（标题由对话内容概括而来，随 `showQuery` 一起关闭）。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `sessionTitle` | string | 新标题：Claude Code 自动生成的会话标题。取回复的第一行，空白折叠为一行，去掉包裹的引号、反引号或 `**` 加粗，超过 120 字符截断并加 `…` |
+| `previousTitle` | string | 仅当标题由旧标题更新而来时出现：更新前的标题 |
+
+信封：priority `2`，tags `["label"]`；信封标题为 `🏷️ <会话标题> · <project>`。
+
+```json
+{"v":1,"kind":"title","seq":2,"time":1798338414600,"turn":"ghux97","agent":"claude","agentName":"Claude Code","model":"claude-sonnet-4-5","project":"magpie-gateway-notify","cwd":"E:\\work\\Magpie_custom\\magpie-gateway-notify","via":["xinhe-pc"],"session":"098fd0b1-2619-4519-a73b-071edf8ace4c","sessionTitle":"修复状态屏幕的并发显示","previousTitle":"状态屏幕","title":"🏷️ 修复状态屏幕的并发显示 · magpie-gateway-notify","text":"会话标题: 修复状态屏幕的并发显示\n原会话标题: 状态屏幕"}
 ```
 
 ### `tool` — 模型请求调用工具
@@ -217,6 +241,7 @@ ntfy 优先级（1 最低 … 5 最高）与 tags：
 | kind | priority | tags |
 |---|---|---|
 | `start` | 2 | `["arrow_forward"]` |
+| `title` | 2 | `["label"]` |
 | `tool` | 2 | `["wrench"]` |
 | `resume` | 2 | `["thought_balloon"]` |
 | `waiting` | 2 | `["hourglass_flowing_sand"]` |
@@ -224,15 +249,16 @@ ntfy 优先级（1 最低 … 5 最高）与 tags：
 | `done` | 3 | `["white_check_mark"]` |
 | `failed` | 4 | `["x"]` |
 
-这些只是给 ntfy 客户端的提示。程序判断状态请用 `kind`、`ok`、`state`，不要依赖 `title`、`tags` 或 `priority` 的文案。所有事件（包括 `start`/`done`/`failed`）的 `title` 都以 ` · <project>` 结尾（没有项目时不加），在 ntfy App / 网页里同时看多个会话时可据此区分项目。
+这些只是给 ntfy 客户端的提示。程序判断状态请用 `kind`、`ok`、`state`，不要依赖 `title`、`tags` 或 `priority` 的文案。所有事件（包括 `start`/`title`/`done`/`failed`）的 `title` 都以 ` · <project>` 结尾（没有项目时不加），在 ntfy App / 网页里同时看多个会话时可据此区分项目；`title` 事件的标题是 `🏷️ <会话标题> · <project>`。
 
 ## 7. 消费端读取规则
 
 - **排序**：同一 `turn` 内按 `seq` 排序（严格递增）。网络投递顺序不保证与 `seq` 一致。
 - **去重**：按信封 `id` 去重；同一 `turn` 里已见过的 `seq` 可忽略。
 - **归类**：`turn` 是一次运行；`session` 归并同一 agent 会话的多次运行；`via` + `project` 表示运行发生在哪台电脑、哪个目录。
-- **完整性**：一个回合可能没有 `tool`/`resume`（纯文本回答），可能没有 `waiting`，也可能直接 `start → done`。正常结束一定有且只有一条终态事件 `done` 或 `failed`。没有任何终态事件的回合表示被中断（插件宿主重启、magpie 重启、连接中断）。
-- **隐私开关只删字段，不改变 kind 和 seq**：`showQuery: false` → 没有 `query`；`showInputs: false` → 所有 `calls[].brief` 为 `""`；`includeText: false` → 没有 `excerpt`。
+- **会话标题**：`session` 的当前标题取该会话最新的 `title` 事件（按 `time`），或任意事件上的 `sessionTitle` 字段（已带最近标题，无需自己拼）。`title` 事件不开启也不结束回合，判断回合状态时忽略它即可；它可以出现在 `done`/`failed` 之后，不算新回合。
+- **完整性**：一个回合可能没有 `tool`/`resume`（纯文本回答），可能没有 `waiting`，也可能直接 `start → done`；`title` 事件可能有也可能没有、位置不固定。正常结束一定有且只有一条终态事件 `done` 或 `failed`。没有任何终态事件的回合表示被中断（插件宿主重启、magpie 重启、连接中断）。
+- **隐私开关只删字段，不改变其它事件的 kind 和 seq**：`showQuery: false` → 没有 `query`，并且不采集会话标题（没有 `title` 事件，所有事件都没有 `sessionTitle`）；`showInputs: false` → 所有 `calls[].brief` 为 `""`；`includeText: false` → 没有 `excerpt`。
 - **判断是否结构化**：仅当 `screen.format` 为 `"json"`（默认）时，`JSON.parse(envelope.message)` 得到的对象才有 `v` 和 `kind`。`format: "text"` 时消息只是人类可读的 `text`。
 - **来源**：网关上的屏幕要处理其它 magpie 转发的请求，需开启 `allOrigins: true`；此时 `agent` 是真实客户端（`"claude"`），`via` 列出经过的电脑。
 - **多会话并发**：同一话题上可以同时有多个 Claude Code 会话的回合交错出现；每个回合有独立的 `turn`、`seq` 和 `session`/`project` 字段，按 `turn` 分组即可分开，详见 §8。
@@ -246,10 +272,11 @@ ntfy 优先级（1 最低 … 5 最高）与 tags：
 - **每条事件自带身份**：`session`、`project`、`cwd`、`via`、`turn` 随每条事件发出；一个回合的事件永远只带它自己的这些字段。
 - **标题带项目名**：所有事件标题末尾是 ` · <project>`（如 `🔧 Bash · proj-a`、`⏱ 运行中 · 1 分钟 · proj-a`），在 ntfy App / 网页里也能区分不同项目。
 - **事件会交错**：多个会话同时运行时，它们的事件按发生顺序交错出现在同一主题里。消费端按 `turn` 分组、组内按 `seq` 排序即可还原每个会话的完整过程（§7）。同一会话内的子代理仍被排除。
-- **终端订阅器 `screen.mjs`**：跟踪"打开中"的回合（见过 `start` 且尚未 `done`/`failed`）。同时有多个回合打开时，每行标题前加 `[project#turn]` 标签并按 `turn` 着色；只剩一个回合时标题前不加标签，输出与单会话时相同：
+- **终端订阅器 `screen.mjs`**：跟踪"打开中"的回合（见过 `start` 且尚未 `done`/`failed`）。同时有多个回合打开时，每行标题前加 `[project#turn]` 标签并按 `turn` 着色；只剩一个回合时标题前不加标签，输出与单会话时相同。`title` 事件不会把回合算作打开，只在旁边有别的打开回合时加 `[project#turn]` 标签：
 
 ```
 [14:02:11] • ▶ Claude Code · proj-a
+[14:02:12] • [proj-a#ghux97] 🏷️ 修复登录超时 · proj-a
 [14:02:13] • [proj-b#k2ab9x] ▶ Claude Code · proj-b
 [14:02:19] • [proj-a#ghux97] 🔧 Bash · proj-a
 [14:02:20] • [proj-b#k2ab9x] 🔧 Read · proj-b

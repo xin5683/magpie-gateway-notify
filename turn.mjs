@@ -228,6 +228,35 @@ export function recap(body, protocol) {
   return t.length > 0 && t.at(-1).trimStart().startsWith(RECAP)
 }
 
+// Claude Code's session title. It names a conversation when the first
+// message goes out, and asks again as the conversation moves on, in a side
+// request to the small fast model with no tools: one user message holding
+// the user's own words inside <session>…</session>, then the ask. Captured
+// from claude 2.1.316 (fixtures/claude-2.1.316/agent-queued-01.json and
+// -05.json):
+//   <session>
+//   fix the failing test
+//   </session>
+//
+//   Write the title in the predominant language of the session — a stray
+//   word or code token in another language doesn't change it, and neither
+//   does the English of these instructions.
+// The claude 2.1.358 binary keeps that ask and adds <current_title> (the
+// title the session already has) and <taken_title> (another open session's
+// title) blocks and the "Keep technical terms and code identifiers in their
+// original form." line. The reply is plain text and end_turn: the title.
+const TITLE_ASK = "Write the title in the predominant language of the session"
+
+// titleAsk: the request asks Claude Code's model for the session's title;
+// it neither opens nor closes a turn (it has no tools, as progressSummary
+// and recap don't)
+export function titleAsk(body, protocol) {
+  if (protocol !== "anthropic" || hasTools(body, protocol)) return false
+  const t = firstWords(body, protocol)
+  if (!t || !/<session>[\s\S]*<\/session>/.test(t)) return false
+  return t.includes(TITLE_ASK) || /<current_title>[\s\S]*<\/current_title>/.test(t) || /<taken_title>[\s\S]*<\/taken_title>/.test(t)
+}
+
 // Claude Code's background agents. The Agent tool can return at once ("Async
 // agent launched successfully"), and the Workflow tool always does ("Workflow
 // launched in background"): LAUNCHED, by the tool that answers so. SendMessage

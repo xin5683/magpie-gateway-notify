@@ -58,6 +58,8 @@ Besides the push that closes a turn, the plugin can publish every step of a runn
           From: xinhe-pc
 
           fix the failing test in turn.mjs
+[14:02:12] • 🏷️ 修复失败的测试 · my-project
+          会话标题: 修复失败的测试
 [14:02:19] • 🔧 Bash · my-project
           npm test
 [14:02:24] • 💭 继续思考 · my-project
@@ -73,7 +75,8 @@ Events (not gated by `minMinutes` or `cooldownSeconds`; those are for the closin
 
 | event | when | shows |
 |---|---|---|
-| start | a turn opens (your words reach the model) or you send a new message mid-turn | `▶ <agent> · <project>`, the model, where the request came from (`caller.via`), and with `showQuery` your question |
+| start | a turn opens (your words reach the model) or you send a new message mid-turn | `▶ <agent> · <project>`, the model, where the request came from (`caller.via`), and with `showQuery` your question and the session title once known |
+| title | Claude Code's automatic session title: generated at the start, and again when the conversation moves to another subject (asking again and getting the same title sends nothing; `showQuery` off leaves it out) | `🏷️ <session title> · <project>`, the new `sessionTitle` and, when it changed, `previousTitle`; later events of that session carry `sessionTitle` too |
 | tool | the model's reply asks for tools | `🔧 <Tool> ×n · <project>`, and with `showInputs` each call's brief: Bash's command, Read/Write/Edit's file, Grep/Glob's pattern, WebFetch's url, WebSearch's query, Agent's description, any other tool's arguments as JSON |
 | resume | the next request carries the tool result: the tool is done and the model thinks again | `💭 thinking · <project>`, with the tool and how long it ran |
 | waiting | the reply ended, but the Claude Code background agents it launched are still running | `⏳ waiting for background agents · <project>` |
@@ -89,7 +92,7 @@ The screen's options, nested under `screen`:
   "topic": "magpie-claude-status",
   "token": "",               // Bearer token, if the server asks for one
   "heartbeatSeconds": 60,    // 0 turns the heartbeat off
-  "showQuery": true,         // include your last question (ctx.query)
+  "showQuery": true,         // include your last question (ctx.query) and Claude Code's session title
   "showInputs": true,        // include the brief tool inputs (file paths, commands, …)
   "format": "json"           // "json": the message is the event as JSON; "text": human lines
 }
@@ -107,11 +110,12 @@ Every message on the topic is a structured event. The ntfy envelope is JSON as a
 {"v":1,"kind":"tool","seq":2,"time":1798337300000,"turn":"k3f9a1x2","agent":"claude","agentName":"Claude Code","model":"rock5b/anthropic/deepseek-v4.1-flash-1214[1m]","project":"my-project","cwd":"/home/ted/code/my-project","via":["xinhe-pc"],"session":"d34b8b92-…","tools":["Bash"],"count":1,"calls":[{"name":"Bash","brief":"npm test"}],"title":"🔧 Bash","text":"npm test"}
 ```
 
-Every event has: `v` (schema version, 1), `kind` (`start`, `tool`, `resume`, `waiting`, `heartbeat`, `done`, `failed`), `seq` (1, 2, … within the turn), `time` (ms since the epoch), `turn` (opaque id of the turn: the same for all its events; a new one when the next run starts, while a new message mid-turn keeps it and sends `start` with `restarted: true`), `agent` and `agentName`, `model`, `project` and `cwd`, `via` (the computers the request came through, `[]` on the gateway's own computer), `session` (the agent's session id), and the human `title` and `text` the terminal viewer shows (`text` is the `message` of `format: "text"`). Then, by kind:
+Every event has: `v` (schema version, 1), `kind` (`start`, `title`, `tool`, `resume`, `waiting`, `heartbeat`, `done`, `failed`), `seq` (1, 2, … within the turn), `time` (ms since the epoch), `turn` (opaque id of the turn: the same for all its events; a new one when the next run starts, while a new message mid-turn keeps it and sends `start` with `restarted: true`), `agent` and `agentName`, `model`, `project` and `cwd`, `via` (the computers the request came through, `[]` on the gateway's own computer), `session` (the agent's session id), `sessionTitle` (once Claude Code has named the session, with `showQuery` on: every later event of it carries the latest title), and the human `title` and `text` the terminal viewer shows (`text` is the `message` of `format: "text"`). Then, by kind:
 
 | kind | own fields |
 |---|---|
 | start | `query` (your question, with `showQuery`), `restarted: true` when a new message from you started the turn over |
+| title | `sessionTitle` (the session title Claude Code's model just wrote), `previousTitle` (when it replaced an earlier title) |
 | tool | `tools` (distinct names), `count`, `calls: [{name, brief}]` (`brief` is "" with `showInputs` off) |
 | resume | `tool` (e.g. `"Bash + Read"`), `tools`, `elapsedMs`, `seconds` |
 | waiting | `background` (how many background agents are still out) |
@@ -127,7 +131,7 @@ node screen.mjs --server http://192.168.31.36:18080 --topic magpie-claude-status
 curl -s "http://192.168.31.36:18080/magpie-claude-status/json?poll=1&since=all" | jq -c 'select(.event=="message") | .message | fromjson | select(.kind=="done")'
 ```
 
-The full wire protocol — starting with what the screen can send (the seven events), then the envelope, every field of every kind, ordering and reading rules, versioning — is in [PROTOCOL.md](./PROTOCOL.md) (Chinese), with the event schema in [protocol.schema.json](./protocol.schema.json).
+The full wire protocol — starting with what the screen can send (the eight events), then the envelope, every field of every kind, ordering and reading rules, versioning — is in [PROTOCOL.md](./PROTOCOL.md) (Chinese), with the event schema in [protocol.schema.json](./protocol.schema.json).
 
 With `format: "text"` the message is the human lines instead (what the ntfy app shows cleanly); the envelope's `title`, `priority` and `tags` are the same either way.
 
@@ -201,7 +205,7 @@ Optional fields are shown with their defaults where they have one. A channel mis
 
 By default a push carries the agent, the project folder's name, the model and how long the turn took — no prompt, no reply, no file contents. `includeText` adds the first `maxTextLength` characters of the model's last answer; leave it off when a channel isn't yours alone. A push goes only to the channels you list. Pick an ntfy topic nobody can guess, or use your own ntfy server with a token: anyone who knows a topic on ntfy.sh can read it.
 
-The status screen does show your words by default: `screen.showQuery` adds the user's last message (`ctx.query`) to the start and heartbeat events, and `screen.showInputs` adds the brief tool inputs (a Bash command, a file path, a search pattern). Turn both off to keep the screen to names and timings, or put the screen on a topic only you can read (your own ntfy server with a token, `screen.token`). The screen's topic is separate from the channels' topics.
+The status screen does show your words by default: `screen.showQuery` adds the user's last message (`ctx.query`) to the start and heartbeat events and Claude Code's automatic session title (the `title` event and the `sessionTitle` field, which its model writes from your conversation), and `screen.showInputs` adds the brief tool inputs (a Bash command, a file path, a search pattern). Turn both off to keep the screen to names and timings, or put the screen on a topic only you can read (your own ntfy server with a token, `screen.token`). The screen's topic is separate from the channels' topics.
 
 ## How it runs
 

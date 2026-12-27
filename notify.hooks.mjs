@@ -11,7 +11,7 @@
 // message to the channels and returns at once. Nothing here throws, and
 // nothing is awaited on the request's path: a broken channel must never
 // touch the request.
-import { hasTools, opensTurn, ending, firstWords, compacting, continued, background, subagent, progressSummary, recap, toolCalls, toolBrief } from "./turn.mjs"
+import { hasTools, opensTurn, ending, firstWords, compacting, continued, background, subagent, progressSummary, recap, titleAsk, toolCalls, toolBrief } from "./turn.mjs"
 import { send, usable } from "./channels.mjs"
 
 // open conversations: key -> { key, base, start, seen, agent, model, cwd, via, query, busy, waiting, nested, failed, background, compactedAt, lastTool, heartbeat, paused }
@@ -43,6 +43,15 @@ const turns = new Map()
 const latest = new Map()
 // last notification by conversation, for the cooldown
 const sentAt = new Map()
+// Claude Code's own session titles (its side request asks the model to name
+// the conversation): base -> { text, at }
+const titles = new Map()
+// a title that replied before its session's first turn reached the hooks:
+// base -> { text, prev, at }, published right after the next turn's start
+const pendingTitles = new Map()
+// the last finished top-level turn per base: base -> { turn: snapshot, at },
+// so a title replying after its turn ended still goes out under that turn
+const endedTurns = new Map()
 // last sign-in push by provider, account and state, for its cooldown
 const accountSentAt = new Map()
 const MAX_TURNS = 500
@@ -73,10 +82,11 @@ export const defaults = {
   accounts: true,
   accountCooldownMinutes: 60,
   // the status screen: every step of a running turn published to an ntfy
-  // topic (start, tool, resume, waiting, heartbeat, done, failed), off until
-  // enabled with a topic. heartbeatSeconds 0 turns the heartbeat off. format
-  // "json": the message is the event as JSON (for programs); "text": the
-  // human lines
+  // topic (start, title, tool, resume, waiting, heartbeat, done, failed), off
+  // until enabled with a topic. heartbeatSeconds 0 turns the heartbeat off.
+  // format "json": the message is the event as JSON (for programs); "text":
+  // the human lines. showQuery off leaves the user's words out, and with
+  // them Claude Code's session title, which is generated from them
   screen: { enabled: false, server: "", topic: "", token: "", heartbeatSeconds: 60, showQuery: true, showInputs: true, format: "json" },
 }
 
@@ -84,6 +94,7 @@ const words = {
   en: {
     done: "done", failed: "failed", took: "took", model: "Model", agent: "Agent", h: "h", min: "min", s: "s",
     via: "From", thinking: "thinking", running: "running", waiting: "waiting for background agents", background: "background agents", tool: "Tool",
+    sessionTitle: "Session title", previousTitle: "Previous title",
     signedOut: (p, a) => `${p} account ${a} signed out`,
     ending: (p, a, d) => `${p} account ${a}: sign-in ends in ${d} day${d === 1 ? "" : "s"}`,
     signInAgain: "Sign in again in magpie.",
@@ -91,6 +102,7 @@ const words = {
   zh: {
     done: "完成", failed: "失败", took: "用时", model: "模型", agent: "Agent", h: "小时", min: "分钟", s: "秒",
     via: "来源", thinking: "继续思考", running: "运行中", waiting: "等待后台代理", background: "后台代理", tool: "工具",
+    sessionTitle: "会话标题", previousTitle: "原会话标题",
     signedOut: (p, a) => `${p} 账号 ${a} 已登出`,
     ending: (p, a, d) => `${p} 账号 ${a} 的登录将在 ${d} 天后失效`,
     signInAgain: "请在 magpie 中重新登录。",
@@ -195,6 +207,9 @@ function prune(t) {
   while (turns.size > MAX_TURNS) forget(turns.keys().next().value)
   for (const [k, v] of latest) if (!turns.has(v)) latest.delete(k)
   for (const [k, v] of sentAt) if (t - v > STALE) sentAt.delete(k)
+  for (const [k, v] of titles) if (t - v.at > STALE) titles.delete(k)
+  for (const [k, v] of pendingTitles) if (t - v.at > STALE) pendingTitles.delete(k)
+  for (const [k, v] of endedTurns) if (t - v.at > STALE) endedTurns.delete(k)
 }
 
 // a conversation that shows up while another top-level one in the same
@@ -222,6 +237,16 @@ export function onRequest(body, ctx) {
     const agent = who(ctx)
     if (o.agents.length && !o.agents.includes(agent)) return undefined
     const base = baseOf(ctx)
+    // Claude Code's session title: a side request without tools. It opens no
+    // turn; onResponse publishes the title it gets back (a title request
+    // normally carries the session id, but not the work folder, so its base
+    // may be the session alone — or nothing, matched by titleTurn)
+    if (screen && o.screen.showQuery && ctx?.kind !== "subagent" && titleAsk(body, ctx?.protocol)) {
+      if (ctx.state) ctx.state.notify = {
+        title: { base, agent, model: ctx.model ?? body?.model ?? "", via: viaOf(ctx), session: typeof ctx.session === "string" ? ctx.session : "" },
+      }
+      return undefined
+    }
     if (!base) return undefined
     const first = firstWords(body, ctx?.protocol)
     const key = first ? `${base}#${hash(first)}` : latest.get(base) ?? `${base}#`
@@ -309,6 +334,7 @@ export function onRequest(body, ctx) {
         turn.query = q
         turn.lastTool = null
         screenStart(o, screen, turn, restarted)
+        if (opened) emitPendingTitle(o, screen, turn)
       } else if (q && !resumed) {
         turn.query = q
       }
@@ -325,7 +351,10 @@ export function onRequest(body, ctx) {
 
 export function onResponse(reply, ctx) {
   try {
-    const turn = ctx?.state?.notify?.turn
+    const pending = ctx?.state?.notify
+    // a session-title side request: publish its title, never touch a turn
+    if (pending?.title && !pending.turn) { titleReply(reply, ctx, pending.title); return }
+    const turn = pending?.turn
     if (!turn) return
     turn.busy = Math.max(0, turn.busy - 1)
     turn.seen = now()
@@ -363,6 +392,7 @@ export function onResponse(reply, ctx) {
       const t = now()
       notify(key, snap, t, true, end.text, o)
       screenEnd(o, screen, snap, t, true, end.text)
+      rememberEnded(snap)
       return
     }
     // agents retry 429s and 5xx on their own, and Esc arrives as a failure
@@ -375,6 +405,7 @@ export function onResponse(reply, ctx) {
       const snap = { ...turn, model }
       notify(turn.key, snap, at, false, "", o)
       screenEnd(o, screen, snap, at, false, "")
+      rememberEnded(snap)
     }, o.failureHoldSeconds * 1000)
     turn.failed = { at, timer }
   } catch {}
@@ -442,10 +473,13 @@ function notify(key, turn, t, ok, text, o) {
 // dropped), so the JSON is the message itself.
 function sendScreen(o, ch, turn, kind, title, body, fields, priority, tags) {
   turn.seq = (turn.seq ?? 0) + 1
+  // once Claude Code has named the session, every event of it says so
+  const known = titles.get(turn.base)?.text
   const event = {
     v: 1, kind, seq: turn.seq, time: now(), turn: turn.id ?? "",
     agent: turn.agent, agentName: agentLabel(turn.agent), model: turn.model,
     project: projectOf(turn), cwd: turn.cwd ?? "", via: turn.via ?? [], session: turn.session ?? "",
+    ...(known ? { sessionTitle: known } : {}),
     ...fields,
   }
   const ok = kind !== "failed"
@@ -463,6 +497,8 @@ function screenStart(o, ch, turn, restarted) {
   const lines = []
   if (turn.model) lines.push(`${w.model}: ${turn.model}`)
   if (turn.via?.length) lines.push(`${w.via}: ${turn.via.join(" → ")}`)
+  const st = titles.get(turn.base)?.text
+  if (st) lines.push(`${w.sessionTitle}: ${st}`)
   const q = o.screen.showQuery ? oneLine(turn.query, 400) : ""
   if (q) { if (lines.length) lines.push(""); lines.push(q) }
   sendScreen(o, ch, turn, "start", `▶ ${agentLabel(turn.agent)}${project ? ` · ${project}` : ""}`, lines.join("\n"), {
@@ -516,6 +552,96 @@ function screenEnd(o, ch, turn, t, ok, text) {
   sendScreen(o, ch, turn, ok ? "done" : "failed", m.title, m.body, {
     ok, elapsedMs: ms, seconds: Math.round(ms / 1000), ...(m.excerpt ? { excerpt: m.excerpt } : {}),
   }, ok ? 3 : 4, ok ? ["white_check_mark"] : ["x"])
+}
+
+// ---- Claude Code's session title. It names the conversation in a side
+// request without tools (titleAsk); its reply is the title. The screen
+// publishes it once (kind "title") when it is new or changed, and every
+// later event of that session carries it as sessionTitle. A title belongs
+// to the session, not to a turn: it may reply mid-turn, after the turn
+// ended, or before the session's first turn reached the hooks.
+function cleanTitle(raw) {
+  const s = String(raw ?? "").replace(/\r/g, "").split("\n").map((l) => l.trim()).find(Boolean) ?? ""
+  let out = s.replace(/\s+/g, " ")
+  // the wrapping quotes, backticks or emphasis a model often puts around it
+  for (let i = 0; i < 3; i++) {
+    const m = out.match(/^(["'`“”‘’「」『』]+)([\s\S]*?)(["'`“”‘’「」『』]+)$/)
+    if (!m || !m[2].trim()) break
+    out = m[2].trim()
+  }
+  out = out.replace(/^\*\*([\s\S]*)\*\*$/, "$1").trim()
+  out = out.replace(/^(?:session\s+)?title\s*[:：]\s*/i, "").trim()
+  return oneLine(out, 120)
+}
+
+// the turn a title reply goes out under: the session's live top-level turn,
+// else the last turn of it that ended, else none (the title waits for the
+// next start). A title request carries no work folder; without a session id
+// it joins the one recent top-level turn of its agent that is mid-request.
+function titleTurn(info, t) {
+  if (info.base) {
+    let live = null
+    for (const v of turns.values()) if (!v.nested && v.base === info.base && (!live || v.seen > live.seen)) live = v
+    if (live) return { base: info.base, turn: live }
+    const ended = endedTurns.get(info.base)
+    if (ended) return { base: info.base, turn: ended.turn }
+    return { base: info.base }
+  }
+  const via = (v) => Array.isArray(v) ? v : []
+  const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i])
+  const c = [...turns.values()].filter((v) => !v.nested && v.agent === info.agent && same(via(v.via), via(info.via)) && t - v.seen < ACTIVE && v.busy > 0)
+  return c.length === 1 ? { base: c[0].base, turn: c[0] } : { base: "" }
+}
+
+function screenTitle(o, ch, turn, text, prev) {
+  const w = words[o.lang]
+  const lines = [`${w.sessionTitle}: ${text}`]
+  if (prev) lines.push(`${w.previousTitle}: ${prev}`)
+  sendScreen(o, ch, turn, "title", titled(`🏷️ ${text}`, turn), lines.join("\n"), {
+    sessionTitle: text, ...(prev ? { previousTitle: prev } : {}),
+  }, 2, ["label"])
+}
+
+// right after a new top-level turn's start: a title that replied before any
+// turn of its session existed is published now (seq 2)
+function emitPendingTitle(o, ch, turn) {
+  const p = pendingTitles.get(turn.base)
+  if (!p) return
+  pendingTitles.delete(turn.base)
+  if (!o.screen.showQuery || titles.get(turn.base)?.text !== p.text) return
+  screenTitle(o, ch, turn, p.text, p.prev)
+}
+
+function titleReply(reply, ctx, info) {
+  if (ctx?.success === false) return
+  const o = options(ctx?.options)
+  const ch = screenChannel(o)
+  if (!ch || !o.screen.showQuery) return
+  const end = ending(reply, ctx?.protocol)
+  if (!end.done) return
+  const text = cleanTitle(end.text)
+  if (!text) return
+  const t = now()
+  const found = titleTurn(info, t)
+  const base = found.base
+  if (!base) return
+  const prev = titles.get(base)?.text ?? ""
+  if (prev === text) return // asked again, same title: nothing new to say
+  titles.delete(base)
+  titles.set(base, { text, at: t })
+  while (titles.size > MAX_TURNS) titles.delete(titles.keys().next().value)
+  pendingTitles.delete(base)
+  if (found.turn) { screenTitle(o, ch, found.turn, text, prev); return }
+  pendingTitles.set(base, { text, prev, at: t })
+  while (pendingTitles.size > MAX_TURNS) pendingTitles.delete(pendingTitles.keys().next().value)
+}
+
+// the turn just ended: a title replying later goes out under its id and seq
+function rememberEnded(snap) {
+  if (!snap?.base || snap.nested) return
+  endedTurns.delete(snap.base)
+  endedTurns.set(snap.base, { turn: snap, at: now() })
+  while (endedTurns.size > MAX_TURNS) endedTurns.delete(endedTurns.keys().next().value)
 }
 
 // the status screen's heartbeat: a timer while a top-level turn runs, re-armed
@@ -572,7 +698,7 @@ export function message(turn, ms, ok, text, o) {
 // sends in flight
 export function reset(clock, timers) {
   for (const k of [...turns.keys()]) forget(k)
-  latest.clear(); sentAt.clear(); accountSentAt.clear(); pending = new Set()
+  latest.clear(); sentAt.clear(); accountSentAt.clear(); titles.clear(); pendingTitles.clear(); endedTurns.clear(); pending = new Set()
   now = clock ?? (() => Date.now())
   later = timers?.later ?? ((fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return t })
   cancel = timers?.cancel ?? ((t) => clearTimeout(t))
