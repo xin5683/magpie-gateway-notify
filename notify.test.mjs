@@ -7,7 +7,7 @@ import { readFileSync, readdirSync } from "node:fs"
 import { onRequest, onResponse, onSignIn, signInMessage, reset, settled, options, duration, message } from "./notify.hooks.mjs"
 import { opensTurn, ending, hasTools, firstWords, compacting, continued, notificationOnly, background, subagent, progressSummary, recap, toolCalls, toolBrief } from "./turn.mjs"
 import { send, usable } from "./channels.mjs"
-import { parseArgs, formatMessage, parsePayload, jsonLine } from "./screen.mjs"
+import { parseArgs, formatMessage, parsePayload, jsonLine, createRenderer } from "./screen.mjs"
 
 const realFetch = globalThis.fetch
 let calls = []
@@ -1312,16 +1312,16 @@ test("status screen: start, tool, resume, tool, resume, done on the topic", asyn
   expect(calls[0].url).toBe(SCR)
   expect(b[0]).toMatchObject({ topic: "magpie-claude-status", title: "▶ Claude Code · magpie-plugins", priority: 2, tags: ["arrow_forward"] })
   expect(b[0].message).toBe("Model: claude-opus\n\nfix the test in turn.mjs")
-  expect(b[1]).toMatchObject({ topic: "magpie-claude-status", title: "🔧 Bash", message: "npm test", priority: 2, tags: ["wrench"] })
+  expect(b[1]).toMatchObject({ topic: "magpie-claude-status", title: "🔧 Bash · magpie-plugins", message: "npm test", priority: 2, tags: ["wrench"] })
   clock += 4_000
   await exchange("anthropic", aResult, aReadUse, { options: o })
   b = scrCalls()
-  expect(b[2]).toMatchObject({ title: "💭 thinking", message: "Bash · 4 s", tags: ["thought_balloon"] })
-  expect(b[3]).toMatchObject({ title: "🔧 Read", message: "/home/ted/code/magpie-plugins/turn.mjs", tags: ["wrench"] })
+  expect(b[2]).toMatchObject({ title: "💭 thinking · magpie-plugins", message: "Bash · 4 s", tags: ["thought_balloon"] })
+  expect(b[3]).toMatchObject({ title: "🔧 Read · magpie-plugins", message: "/home/ted/code/magpie-plugins/turn.mjs", tags: ["wrench"] })
   clock += 2_000
   await exchange("anthropic", aResult, aFinal, { options: o })
   b = scrCalls()
-  expect(b[4]).toMatchObject({ title: "💭 thinking", message: "Read · 2 s" })
+  expect(b[4]).toMatchObject({ title: "💭 thinking · magpie-plugins", message: "Read · 2 s" })
   expect(b[5].title).toBe("✅ Claude Code done · magpie-plugins")
   expect(b[5].message).toContain("took 6 s")
   expect(b[5]).toMatchObject({ topic: "magpie-claude-status", priority: 3, tags: ["white_check_mark"] })
@@ -1340,14 +1340,14 @@ test("status screen: several tools in one reply, and same-name calls, in one eve
   clock += 3_000
   await exchange("anthropic", aResult, aFinal, { options: o })
   const b = scrCalls()
-  expect(b[1].title).toBe("🔧 Bash + Read ×3")
+  expect(b[1].title).toBe("🔧 Bash + Read ×3 · magpie-plugins")
   expect(b[1].message).toBe("Bash: ls\nBash: pwd\nRead: a.txt")
   expect(b[2].message).toBe("Bash + Bash + Read · 3 s")
   // two calls of the same tool
   reset(() => clock, fakeTimers); calls = []
   const two = { ...multi, content: [multi.content[0], multi.content[1]] }
   await exchange("anthropic", aUser, two, { options: o, query: "look around" })
-  expect(scrCalls()[1].title).toBe("🔧 Bash ×2")
+  expect(scrCalls()[1].title).toBe("🔧 Bash ×2 · magpie-plugins")
   expect(scrCalls()[1].message).toBe("ls\npwd")
 })
 
@@ -1357,7 +1357,7 @@ test("status screen: showQuery and showInputs off keep words and tool inputs out
   const b = scrCalls()
   expect(b[0].message).not.toContain("secret question")
   expect(b[0].message).toBe("Model: claude-opus")
-  expect(b[1]).toMatchObject({ title: "🔧 Bash", message: "" })
+  expect(b[1]).toMatchObject({ title: "🔧 Bash · magpie-plugins", message: "" })
 })
 
 test("status screen: server falls back to the first ntfy channel's, then ntfy.sh; token and lang are used", async () => {
@@ -1377,7 +1377,7 @@ test("status screen: server falls back to the first ntfy channel's, then ntfy.sh
   reset(() => clock, fakeTimers); calls = []
   await exchange("anthropic", aUser, aBash, { options: scrOpts({}), query: "修一下测试" })
   await exchange("anthropic", aResult, aFinal, { options: { ...scrOpts({}), lang: "zh" } })
-  expect(scrCalls().map((m) => m.title)).toEqual(["▶ Claude Code · magpie-plugins", "🔧 Bash", "💭 继续思考", "✅ Claude Code 完成 · magpie-plugins"])
+  expect(scrCalls().map((m) => m.title)).toEqual(["▶ Claude Code · magpie-plugins", "🔧 Bash · magpie-plugins", "💭 继续思考 · magpie-plugins", "✅ Claude Code 完成 · magpie-plugins"])
   expect(scrCalls()[2].message).toBe("Bash · 0 秒")
 })
 
@@ -1438,7 +1438,7 @@ test("status screen on a gateway: caller.agent and caller.via, allOrigins, agent
   const b = scrCalls()
   expect(b[0].title).toBe("▶ Claude Code · magpie-plugins")
   expect(b[0].message).toBe("Model: claude-opus\nFrom: xinhe-pc → study-pc\n\nfix the test")
-  expect(b[1]).toMatchObject({ title: "🔧 Bash", message: "npm test" })
+  expect(b[1]).toMatchObject({ title: "🔧 Bash · magpie-plugins", message: "npm test" })
   // allOrigins off: a gateway-key request is left alone
   calls = []
   await exchange("anthropic", aUser, aFinal, { ...gw, session: "s-x", options: scrOpts() })
@@ -1458,7 +1458,7 @@ test("status screen: waiting for background agents, once per pause", async () =>
   minutes(1)
   await send1("agent-3-launched", { options: o })
   let b = scrCalls()
-  expect(b.at(-1).title).toBe("⏳ waiting for background agents")
+  expect(b.at(-1).title).toBe("⏳ waiting for background agents · magpie-plugins")
   expect(b.at(-1).message).toBe("background agents: 1")
   expect(b.at(-1).tags).toEqual(["hourglass_flowing_sand"])
   expect(b.filter((m) => m.tags?.[0] === "hourglass_flowing_sand")).toHaveLength(1)
@@ -1478,7 +1478,7 @@ test("status screen: a new message from the user mid-turn starts its events over
   expect(b[2].title).toBe("▶ Claude Code · magpie-plugins")
   expect(b[2].message).toContain("second question")
   expect(b[2].message).not.toContain("first question")
-  expect(b[3].title).toBe("🔧 Bash")
+  expect(b[3].title).toBe("🔧 Bash · magpie-plugins")
 })
 
 test("status screen: a subagent's steps never reach the screen", async () => {
@@ -1519,12 +1519,12 @@ test("status screen: structured events by default: the message is the event as J
   const ev = payloads()
   expect(env).toHaveLength(6)
   // the ntfy envelope stays human-readable (title, priority, tags); the message is the event
-  expect(env[1]).toMatchObject({ topic: "magpie-claude-status", title: "🔧 Bash", priority: 2, tags: ["wrench"] })
+  expect(env[1]).toMatchObject({ topic: "magpie-claude-status", title: "🔧 Bash · magpie-plugins", priority: 2, tags: ["wrench"] })
   const base = { v: 1, agent: "claude", agentName: "Claude Code", model: "claude-opus", project: "magpie-plugins", cwd: "/home/ted/code/magpie-plugins", via: [], session: "sess-1" }
   expect(ev[0]).toMatchObject({ ...base, kind: "start", seq: 1, time: 1_000_000, query: "fix the test", title: "▶ Claude Code · magpie-plugins", text: "Model: claude-opus\n\nfix the test" })
   expect(typeof ev[0].turn).toBe("string")
-  expect(ev[1]).toMatchObject({ ...base, kind: "tool", seq: 2, time: 1_000_000, turn: ev[0].turn, tools: ["Bash"], count: 1, calls: [{ name: "Bash", brief: "npm test" }], title: "🔧 Bash", text: "npm test" })
-  expect(ev[2]).toMatchObject({ kind: "resume", seq: 3, time: 1_004_000, tool: "Bash", tools: ["Bash"], elapsedMs: 4_000, seconds: 4, title: "💭 thinking", text: "Bash · 4 s" })
+  expect(ev[1]).toMatchObject({ ...base, kind: "tool", seq: 2, time: 1_000_000, turn: ev[0].turn, tools: ["Bash"], count: 1, calls: [{ name: "Bash", brief: "npm test" }], title: "🔧 Bash · magpie-plugins", text: "npm test" })
+  expect(ev[2]).toMatchObject({ kind: "resume", seq: 3, time: 1_004_000, tool: "Bash", tools: ["Bash"], elapsedMs: 4_000, seconds: 4, title: "💭 thinking · magpie-plugins", text: "Bash · 4 s" })
   expect(ev[3]).toMatchObject({ kind: "tool", seq: 4, tools: ["Read"], calls: [{ name: "Read", brief: "/home/ted/code/magpie-plugins/turn.mjs" }] })
   expect(ev[4]).toMatchObject({ kind: "resume", seq: 5, elapsedMs: 2_000, seconds: 2, tool: "Read" })
   expect(ev[5]).toMatchObject({ ...base, kind: "done", seq: 6, time: 1_006_000, ok: true, elapsedMs: 6_000, seconds: 6, title: "✅ Claude Code done · magpie-plugins", text: "took 6 s\nModel: claude-opus" })
@@ -1544,7 +1544,7 @@ test("status screen: structured events carry heartbeat state, failure, privacy s
   await exchange("anthropic", aUser, aBash, { options: o, query: "fix the test" })
   await wait(30_000)
   const hb = payloads().at(-1)
-  expect(hb).toMatchObject({ kind: "heartbeat", seq: 3, state: "tool", tool: "Bash", elapsedMs: 30_000, seconds: 30, query: "fix the test", title: "⏱ running · 30 s" })
+  expect(hb).toMatchObject({ kind: "heartbeat", seq: 3, state: "tool", tool: "Bash", elapsedMs: 30_000, seconds: 30, query: "fix the test", title: "⏱ running · 30 s · magpie-plugins" })
   expect(hb.text).toContain("Tool: Bash")
   // showQuery / showInputs off: no query, empty briefs, still structured
   reset(() => clock, fakeTimers); calls = []
@@ -1569,7 +1569,7 @@ test("status screen: structured events carry heartbeat state, failure, privacy s
   minutes(1)
   await send1("agent-3-launched", { options: bgOpts })
   const w = payloads().at(-1)
-  expect(w).toMatchObject({ kind: "waiting", background: 1, title: "⏳ waiting for background agents" })
+  expect(w).toMatchObject({ kind: "waiting", background: 1, title: "⏳ waiting for background agents · magpie-plugins" })
   await wait(30_000)
   expect(payloads().at(-1)).toMatchObject({ kind: "heartbeat", state: "waiting" })
   expect(payloads().at(-1).tool).toBeUndefined()
@@ -1580,6 +1580,99 @@ test("status screen: structured events carry heartbeat state, failure, privacy s
   const g = payloads()
   expect(g[0]).toMatchObject({ kind: "start", agent: "claude", agentName: "Claude Code", via: ["xinhe-pc", "study-pc"] })
   expect(g[0].text).toContain("From: xinhe-pc → study-pc")
+})
+
+test("status screen: two Claude Code sessions at once keep their own turn, seq, project and heartbeat", async () => {
+  const o = scrJson({ heartbeatSeconds: 30 })
+  const A = (extra = {}) => ctx("anthropic", { session: "sess-A", cwd: "/work/proj-a", options: o, ...extra })
+  const B = (extra = {}) => ctx("anthropic", { session: "sess-B", cwd: "/work/proj-b", options: o, ...extra })
+  const step = async (c, body, reply) => { onRequest(body, c); onResponse(reply, c); await settled() }
+  const bUser = { ...aUser, messages: [{ role: "user", content: "refactor the api" }] }
+  const bResult = { ...bUser, messages: [...bUser.messages, { role: "assistant", content: aReadUse.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: "t2", content: "ok" }] }] }
+  // A opens and asks for Bash, then B opens and asks for Read, before A's tool returns
+  await step(A({ query: "task A" }), aUser, aBash)
+  await step(B({ query: "task B" }), bUser, aReadUse)
+  let ev = payloads()
+  expect(ev).toHaveLength(4)
+  const [a0, a1, b0, b1] = ev
+  expect(a0).toMatchObject({ kind: "start", seq: 1, session: "sess-A", project: "proj-a", query: "task A", title: "▶ Claude Code · proj-a" })
+  expect(b0).toMatchObject({ kind: "start", seq: 1, session: "sess-B", project: "proj-b", query: "task B", title: "▶ Claude Code · proj-b" })
+  expect(a1).toMatchObject({ kind: "tool", seq: 2, turn: a0.turn, tools: ["Bash"], title: "🔧 Bash · proj-a" })
+  expect(b1).toMatchObject({ kind: "tool", seq: 2, turn: b0.turn, tools: ["Read"], title: "🔧 Read · proj-b" })
+  expect(a0.turn).not.toBe(b0.turn)
+  // both beat, each on its own turn
+  await wait(30_000)
+  ev = payloads().slice(4)
+  expect(ev).toHaveLength(2)
+  expect(ev.find((e) => e.turn === a0.turn)).toMatchObject({ kind: "heartbeat", seq: 3, state: "tool", tool: "Bash", session: "sess-A", project: "proj-a", title: "⏱ running · 30 s · proj-a" })
+  expect(ev.find((e) => e.turn === b0.turn)).toMatchObject({ kind: "heartbeat", seq: 3, state: "tool", tool: "Read", session: "sess-B", project: "proj-b", title: "⏱ running · 30 s · proj-b" })
+  // B finishes while A keeps running
+  await step(B(), bResult, aFinal)
+  ev = payloads()
+  expect(ev.slice(-2)).toMatchObject([
+    { kind: "resume", seq: 4, turn: b0.turn, tool: "Read" },
+    { kind: "done", seq: 5, turn: b0.turn, ok: true, session: "sess-B", project: "proj-b", title: "✅ Claude Code done · proj-b" },
+  ])
+  // B's heartbeat stopped; A's goes on alone
+  const n = ev.length
+  await wait(30_000)
+  ev = payloads()
+  expect(ev).toHaveLength(n + 1)
+  expect(ev.at(-1)).toMatchObject({ kind: "heartbeat", seq: 4, turn: a0.turn, state: "tool", tool: "Bash", elapsedMs: 60_000, seconds: 60, session: "sess-A" })
+  // A finishes too, in its own seq
+  clock += 1_000
+  await step(A(), aResult, aFinal)
+  ev = payloads().slice(-2)
+  expect(ev).toMatchObject([
+    { kind: "resume", seq: 5, turn: a0.turn, session: "sess-A" },
+    { kind: "done", seq: 6, turn: a0.turn, ok: true, elapsedMs: 61_000, session: "sess-A", project: "proj-a", title: "✅ Claude Code done · proj-a" },
+  ])
+  // no event of one turn ever carries the other's session or project
+  const all = payloads()
+  expect(all.filter((e) => e.turn === a0.turn).every((e) => e.session === "sess-A" && e.project === "proj-a")).toBe(true)
+  expect(all.filter((e) => e.turn === b0.turn).every((e) => e.session === "sess-B" && e.project === "proj-b")).toBe(true)
+  const done = all.length
+  await wait(120_000)
+  expect(payloads()).toHaveLength(done) // nothing beats after both ended
+})
+
+test("screen.mjs tags concurrent turns so interleaved sessions stay apart", () => {
+  const ev = (kind, turn, project, seq, at = 0) => ({
+    v: 1, kind, seq, time: 1_700_000_000_000 + at, turn, session: `s-${turn}`, project, agentName: "Claude Code", agent: "claude",
+    title: `${kind} ${turn}`, text: kind,
+  })
+  const msg = (p) => ({ id: `${p.turn}-${p.seq}`, time: 1_700_000_000, event: "message", topic: "scr", title: p.title, message: JSON.stringify(p), priority: 2, tags: [] })
+  const r = createRenderer({ color: false })
+  const lines = [
+    r(msg(ev("start", "aaaa", "proj-a", 1))), // alone: no tag
+    r(msg(ev("start", "bbbb", "proj-b", 1))), // two open now: tagged
+    r(msg(ev("tool", "aaaa", "proj-a", 2))),
+    r(msg(ev("tool", "bbbb", "proj-b", 2))),
+    r(msg(ev("done", "bbbb", "proj-b", 3))), // tagged, then closed
+    r(msg(ev("tool", "aaaa", "proj-a", 3))), // alone again: untagged
+  ]
+  expect(lines[0]).not.toContain("[proj-a#aaaa]")
+  expect(lines[1]).toMatch(/• \[proj-b#bbbb\] start bbbb/)
+  expect(lines[2]).toMatch(/• \[proj-a#aaaa\] tool aaaa/)
+  expect(lines[3]).toMatch(/• \[proj-b#bbbb\] tool bbbb/)
+  expect(lines[4]).toMatch(/• \[proj-b#bbbb\] done bbbb/)
+  expect(lines[5]).not.toContain("[proj-a#aaaa]")
+  // color on: the tag is colored per turn; --json leaves the event as it is
+  const rc = createRenderer({ color: true })
+  rc(msg(ev("start", "aaaa", "proj-a", 1)))
+  expect(rc(msg(ev("start", "bbbb", "proj-b", 1)))).toMatch(/\x1b\[3[1-6]m\[proj-b#bbbb\]\x1b\[0m \x1b\[1mstart bbbb/)
+  const rj = createRenderer({ color: false, json: true })
+  rj(msg(ev("start", "aaaa", "proj-a", 1)))
+  expect(JSON.parse(rj(msg(ev("start", "bbbb", "proj-b", 1)))).event.turn).toBe("bbbb")
+  // a turn whose end never arrived stops counting after 15 quiet minutes
+  const r2 = createRenderer({ color: false })
+  r2(msg(ev("start", "old", "proj-o", 1, 0)))
+  const later = r2(msg(ev("start", "new", "proj-n", 1, 16 * 60 * 1000)))
+  expect(later).not.toContain("[proj-o#old]")
+  expect(later).not.toContain("[proj-n#new]")
+  // a plain text message passes through untouched
+  expect(r("plain")).toBe("")
+  expect(r({ event: "message", title: "T", message: "hello", priority: 2 })).toMatch(/• T\n  hello$/)
 })
 
 test("screen.mjs reads structured events, prints them as lines, and --json as NDJSON", () => {

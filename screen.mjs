@@ -12,7 +12,9 @@
 // The plugin's screen.format "json" (the default) puts its event as JSON in
 // each message; this viewer prints those as the same human lines (or, with
 // --json, as {id, time, topic, title, priority, tags, event} lines). With
-// "text" the message is the lines already.
+// "text" the message is the lines already. When several agent sessions run
+// at once on the topic, each line is tagged [project#turn] so their events
+// don't get mixed up.
 //
 // --server, --topic and --token default to $NTFY_SERVER, $NTFY_TOPIC and
 // $NTFY_TOKEN; the server defaults to https://ntfy.sh.
@@ -21,6 +23,16 @@ import { pathToFileURL } from "node:url"
 const DIM = "\x1b[2m", BOLD = "\x1b[1m", RESET = "\x1b[0m"
 // ntfy priority: 1 min, 2 low, 3 default, 4 high, 5 urgent
 const PRIORITY = { 1: { color: "\x1b[2m", mark: "·" }, 2: { color: "\x1b[36m", mark: "•" }, 3: { color: "", mark: "●" }, 4: { color: "\x1b[33m", mark: "▲" }, 5: { color: "\x1b[31m", mark: "‼" } }
+// colors for the concurrent-turn tag, picked by the turn's id
+const TURN_COLORS = ["\x1b[36m", "\x1b[35m", "\x1b[33m", "\x1b[32m", "\x1b[34m", "\x1b[31m"]
+// a turn silent this long no longer counts as open (its end was lost: a
+// plugin host restart, a dropped message)
+const QUIET = 15 * 60 * 1000
+function fnv(s) {
+  let h = 0x811c9dc5
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193)
+  return h >>> 0
+}
 
 export function parseArgs(argv, env = process.env) {
   const opts = {
@@ -91,10 +103,34 @@ export function formatMessage(m, opts = {}) {
   const p = parsePayload(m)
   const pr = PRIORITY[Number(m.priority)] ?? PRIORITY[3]
   const title = m.title || p?.title || (Array.isArray(m.tags) ? m.tags.map((t) => `:${t}:`).join(" ") : "") || m.id || ""
-  out.push(`${c(DIM, `[${clockOf(m)}]`)} ${c(pr.color, pr.mark)} ${c(BOLD, title)}`)
+  const label = typeof opts.label === "string" ? opts.label : ""
+  const tag = label ? `${c(TURN_COLORS[fnv(label) % TURN_COLORS.length], `[${label}]`)} ` : ""
+  out.push(`${c(DIM, `[${clockOf(m)}]`)} ${c(pr.color, pr.mark)} ${tag}${c(BOLD, title)}`)
   const body = p ? (typeof p.text === "string" ? p.text : "") : (typeof m.message === "string" ? m.message : "")
   for (const line of body.split(/\r?\n/)) out.push(line ? `${c(DIM, "  ")}${line}` : "")
   return out.join("\n")
+}
+
+// the tag that tells concurrent turns apart: [project#turn] (the agent's
+// name when there is no project)
+const turnTag = (p) => `${p.project || p.agentName || ""}#${p.turn}`
+
+// a stateful renderer for a stream of messages: it remembers which turns are
+// open (a start seen, no done/failed yet) and, while more than one is open,
+// tags each line with its turn, so interleaved events of several sessions
+// stay apart. A single running turn renders exactly as formatMessage does.
+export function createRenderer(opts = {}) {
+  const open = new Map() // turn id -> time (ms) of its last event
+  return (m) => {
+    const p = parsePayload(m)
+    if (!p || typeof p.turn !== "string" || !p.turn) return formatMessage(m, opts)
+    const at = Number.isFinite(p.time) ? p.time : Date.now()
+    for (const [id, t] of open) if (at - t > QUIET) open.delete(id)
+    open.set(p.turn, at)
+    const out = formatMessage(m, { ...opts, label: open.size > 1 ? turnTag(p) : "" })
+    if (p.kind === "done" || p.kind === "failed") open.delete(p.turn)
+    return out
+  }
 }
 
 const headersOf = (opts) => (opts.token ? { authorization: `Bearer ${opts.token}` } : {})
@@ -105,12 +141,13 @@ export async function pollTopic(opts, write = (s) => process.stdout.write(s)) {
   const res = await fetch(urlOf(opts, "?poll=1&since=all"), { headers: headersOf(opts) })
   if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`.trim())
   const text = await res.text()
+  const render = createRenderer(opts)
   for (const line of text.split(/\r?\n/)) {
     const s = line.trim()
     if (!s) continue
     let m
     try { m = JSON.parse(s) } catch { continue }
-    const out = formatMessage(m, opts)
+    const out = render(m)
     if (out) write(`${out}\n`)
   }
 }
@@ -120,6 +157,7 @@ export async function pollTopic(opts, write = (s) => process.stdout.write(s)) {
 export async function followTopic(opts, write = (s) => process.stdout.write(s), log = (s) => console.error(s)) {
   let wait = 1000
   let current = null
+  const render = createRenderer(opts)
   const onStop = () => { current?.abort(); process.exit(0) }
   process.once("SIGINT", onStop)
   process.once("SIGTERM", onStop)
@@ -145,7 +183,7 @@ export async function followTopic(opts, write = (s) => process.stdout.write(s), 
           if (!line) continue
           let m
           try { m = JSON.parse(line) } catch { continue }
-          const out = formatMessage(m, opts)
+          const out = render(m)
           if (out) write(`${out}\n`)
         }
       }

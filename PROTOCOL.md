@@ -17,7 +17,7 @@
 - **内容**：`screen.format: "json"`（默认）时，**信封的 `message` 字段就是事件本身**（一个 JSON 对象序列化成的字符串）。ntfy 会丢弃发布体中不属于信封的自定义字段，所以结构化事件放在 `message` 里。`screen.format: "text"` 时 `message` 是给人看的纯文本，不含结构化事件；程序消费请使用默认的 `"json"`。
 - 主题内容可能包含隐私信息：`screen.showQuery` 决定是否包含你的提问，`screen.showInputs` 决定是否包含工具入参摘要。请使用自建 ntfy + `screen.token`，或一个别人猜不到的主题名。
 
-参考订阅器：`node screen.mjs --server <server> --topic <topic> --json`，每条消息打印一行 `{ id, time, topic, title, priority, tags, event }`（见 §7）。
+参考订阅器：`node screen.mjs --server <server> --topic <topic> --json`，每条消息打印一行 `{ id, time, topic, title, priority, tags, event }`（见 §8）。
 
 ## 2. ntfy 信封（envelope）
 
@@ -60,7 +60,7 @@ const event = JSON.parse(envelope.message)   // 结构化事件
 | `cwd` | string | agent 的工作目录；没有时为 `""` |
 | `via` | string[] | 请求经过的电脑列表，agent 所在电脑在前（如 `["xinhe-pc"]`）；agent 就跑在网关本机时为 `[]` |
 | `session` | string | magpie 传递的会话 id；没有时为 `""`（此时按 agent + 目录归并回合） |
-| `title` | string | 可读标题（与 `envelope.title` 相同） |
+| `title` | string | 可读标题（与 `envelope.title` 相同；以 ` · <project>` 结尾，没有项目时不加） |
 | `text` | string | 可读正文（`format: "text"` 时的 `message`）；可能为 `""` |
 
 **回合（turn）与 `seq` 规则**：
@@ -104,7 +104,7 @@ const event = JSON.parse(envelope.message)   // 结构化事件
 信封：priority `2`，tags `["wrench"]`。
 
 ```json
-{"v":1,"kind":"tool","seq":2,"time":1798338415037,"turn":"ghux97","…":"…","tools":["Bash"],"count":1,"calls":[{"name":"Bash","brief":"echo structured-ok"}],"title":"🔧 Bash","text":"echo structured-ok"}
+{"v":1,"kind":"tool","seq":2,"time":1798338415037,"turn":"ghux97","…":"…","tools":["Bash"],"count":1,"calls":[{"name":"Bash","brief":"echo structured-ok"}],"title":"🔧 Bash · magpie-gateway-notify","text":"echo structured-ok"}
 ```
 
 ### `resume` — 工具执行完毕，模型继续思考
@@ -121,7 +121,7 @@ const event = JSON.parse(envelope.message)   // 结构化事件
 信封：priority `2`，tags `["thought_balloon"]`。
 
 ```json
-{"v":1,"kind":"resume","seq":3,"time":1798338415796,"turn":"ghux97","…":"…","tool":"Bash","tools":["Bash"],"elapsedMs":758,"seconds":1,"title":"💭 继续思考","text":"Bash · 1 秒"}
+{"v":1,"kind":"resume","seq":3,"time":1798338415796,"turn":"ghux97","…":"…","tool":"Bash","tools":["Bash"],"elapsedMs":758,"seconds":1,"title":"💭 继续思考 · magpie-gateway-notify","text":"Bash · 1 秒"}
 ```
 
 ### `waiting` — 等待后台代理
@@ -135,7 +135,7 @@ const event = JSON.parse(envelope.message)   // 结构化事件
 信封：priority `2`，tags `["hourglass_flowing_sand"]`。
 
 ```json
-{"v":1,"kind":"waiting","seq":4,"time":1798338420000,"turn":"ghux97","…":"…","background":1,"title":"⏳ 等待后台代理","text":"后台代理: 1"}
+{"v":1,"kind":"waiting","seq":4,"time":1798338420000,"turn":"ghux97","…":"…","background":1,"title":"⏳ 等待后台代理 · magpie-gateway-notify","text":"后台代理: 1"}
 ```
 
 ### `heartbeat` — 仍在运行
@@ -153,7 +153,7 @@ const event = JSON.parse(envelope.message)   // 结构化事件
 信封：priority `2`，tags `["stopwatch"]`。
 
 ```json
-{"v":1,"kind":"heartbeat","seq":5,"time":1798338460000,"turn":"ghux97","…":"…","state":"tool","tool":"Bash","elapsedMs":60000,"seconds":60,"query":"用 Bash 执行 echo structured-ok","title":"⏱ 运行中 · 1 分钟","text":"工具: Bash\n模型: anthropic/deepseek-v4.1-flash-1214\n\n用 Bash 执行 echo structured-ok"}
+{"v":1,"kind":"heartbeat","seq":5,"time":1798338460000,"turn":"ghux97","…":"…","state":"tool","tool":"Bash","elapsedMs":60000,"seconds":60,"query":"用 Bash 执行 echo structured-ok","title":"⏱ 运行中 · 1 分钟 · magpie-gateway-notify","text":"工具: Bash\n模型: anthropic/deepseek-v4.1-flash-1214\n\n用 Bash 执行 echo structured-ok"}
 ```
 
 ### `done` / `failed` — 回合结束
@@ -196,7 +196,7 @@ ntfy 优先级（1 最低 … 5 最高）与 tags：
 | `done` | 3 | `["white_check_mark"]` |
 | `failed` | 4 | `["x"]` |
 
-这些只是给 ntfy 客户端的提示。程序判断状态请用 `kind`、`ok`、`state`，不要依赖 `title`、`tags` 或 `priority` 的文案。
+这些只是给 ntfy 客户端的提示。程序判断状态请用 `kind`、`ok`、`state`，不要依赖 `title`、`tags` 或 `priority` 的文案。所有事件（包括 `start`/`done`/`failed`）的 `title` 都以 ` · <project>` 结尾（没有项目时不加），在 ntfy App / 网页里同时看多个会话时可据此区分项目。
 
 ## 6. 消费端读取规则
 
@@ -207,9 +207,31 @@ ntfy 优先级（1 最低 … 5 最高）与 tags：
 - **隐私开关只删字段，不改变 kind 和 seq**：`showQuery: false` → 没有 `query`；`showInputs: false` → 所有 `calls[].brief` 为 `""`；`includeText: false` → 没有 `excerpt`。
 - **判断是否结构化**：仅当 `screen.format` 为 `"json"`（默认）时，`JSON.parse(envelope.message)` 得到的对象才有 `v` 和 `kind`。`format: "text"` 时消息只是人类可读的 `text`。
 - **来源**：网关上的屏幕要处理其它 magpie 转发的请求，需开启 `allOrigins: true`；此时 `agent` 是真实客户端（`"claude"`），`via` 列出经过的电脑。
+- **多会话并发**：同一话题上可以同时有多个 Claude Code 会话的回合交错出现；每个回合有独立的 `turn`、`seq` 和 `session`/`project` 字段，按 `turn` 分组即可分开，详见 §7。
 - 嵌套子代理（subagent）内部的步骤永远不会发出。
 
-## 7. 消费示例
+## 7. 多会话并发（多个 Claude Code 同时运行）
+
+一个 ntfy 主题可以同时承载多个 Claude Code 会话，插件保证它们互不串台：
+
+- **回合按会话隔离**：回合键由 magpie 的 `session` 加上会话首个用户消息的哈希组成（没有 `session` 时退化为 agent + 工作目录 + 首个用户消息）。不同 Claude Code 会话的 `session` 不同 → 各自独立的回合对象、独立的 `turn` id、独立的 `seq`（各自从 1 递增）、独立的心跳定时器和开始时间。
+- **每条事件自带身份**：`session`、`project`、`cwd`、`via`、`turn` 随每条事件发出；一个回合的事件永远只带它自己的这些字段。
+- **标题带项目名**：所有事件标题末尾是 ` · <project>`（如 `🔧 Bash · proj-a`、`⏱ 运行中 · 1 分钟 · proj-a`），在 ntfy App / 网页里也能区分不同项目。
+- **事件会交错**：多个会话同时运行时，它们的事件按发生顺序交错出现在同一主题里。消费端按 `turn` 分组、组内按 `seq` 排序即可还原每个会话的完整过程（§6）。同一会话内的子代理仍被排除。
+- **终端订阅器 `screen.mjs`**：跟踪"打开中"的回合（见过 `start` 且尚未 `done`/`failed`）。同时有多个回合打开时，每行标题前加 `[project#turn]` 标签并按 `turn` 着色；只剩一个回合时标题前不加标签，输出与单会话时相同：
+
+```
+[14:02:11] • ▶ Claude Code · proj-a
+[14:02:13] • [proj-b#k2ab9x] ▶ Claude Code · proj-b
+[14:02:19] • [proj-a#ghux97] 🔧 Bash · proj-a
+[14:02:20] • [proj-b#k2ab9x] 🔧 Read · proj-b
+[14:02:25] • [proj-b#k2ab9x] ✅ Claude Code 完成 · proj-b
+[14:02:31] • 🔧 Read · proj-a
+```
+
+超过 15 分钟没有任何事件的"打开"回合不再算打开（例如插件宿主重启丢了 `done`，残留回合不会一直给别的会话加标签）。`--json` 输出不做任何改动，`event.turn` / `event.session` 原样给出。
+
+## 8. 消费示例
 
 参考订阅器 `screen.mjs`（Node 18+ / Bun，零依赖）：
 
@@ -257,6 +279,6 @@ for await (const chunk of res.body) {
 }
 ```
 
-## 8. 版本
+## 9. 版本
 
 `v` 是事件对象的协议版本，当前为 `1`。在 `v: 1` 内可能新增可选字段或新的 `kind` 值：消费端必须忽略不认识的字段和 `kind`。不兼容的变更会提升 `v`。信封格式属于 ntfy 自身，不受 `v` 约束。

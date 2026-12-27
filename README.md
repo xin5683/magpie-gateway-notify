@@ -58,11 +58,11 @@ Besides the push that closes a turn, the plugin can publish every step of a runn
           From: xinhe-pc
 
           fix the failing test in turn.mjs
-[14:02:19] • 🔧 Bash
+[14:02:19] • 🔧 Bash · my-project
           npm test
-[14:02:24] • 💭 继续思考
+[14:02:24] • 💭 继续思考 · my-project
           Bash · 5 s
-[14:02:31] • 🔧 Read
+[14:02:31] • 🔧 Read · my-project
           /home/ted/code/my-project/turn.mjs
 [14:03:02] ● ✅ Claude Code 完成 · my-project
           用时 51 秒
@@ -74,10 +74,10 @@ Events (not gated by `minMinutes` or `cooldownSeconds`; those are for the closin
 | event | when | shows |
 |---|---|---|
 | start | a turn opens (your words reach the model) or you send a new message mid-turn | `▶ <agent> · <project>`, the model, where the request came from (`caller.via`), and with `showQuery` your question |
-| tool | the model's reply asks for tools | `🔧 <Tool> ×n`, and with `showInputs` each call's brief: Bash's command, Read/Write/Edit's file, Grep/Glob's pattern, WebFetch's url, WebSearch's query, Agent's description, any other tool's arguments as JSON |
-| resume | the next request carries the tool result: the tool is done and the model thinks again | `💭 thinking`, with the tool and how long it ran |
-| waiting | the reply ended, but the Claude Code background agents it launched are still running | `⏳ waiting for background agents` |
-| heartbeat | every `heartbeatSeconds` while the turn is quiet (`0` turns it off) | `⏱ running · <elapsed>`, the current step, and with `showQuery` your question |
+| tool | the model's reply asks for tools | `🔧 <Tool> ×n · <project>`, and with `showInputs` each call's brief: Bash's command, Read/Write/Edit's file, Grep/Glob's pattern, WebFetch's url, WebSearch's query, Agent's description, any other tool's arguments as JSON |
+| resume | the next request carries the tool result: the tool is done and the model thinks again | `💭 thinking · <project>`, with the tool and how long it ran |
+| waiting | the reply ended, but the Claude Code background agents it launched are still running | `⏳ waiting for background agents · <project>` |
+| heartbeat | every `heartbeatSeconds` while the turn is quiet (`0` turns it off) | `⏱ running · <elapsed> · <project>`, the current step, and with `showQuery` your question |
 | done / failed | the turn ends (a failure after the `failureHoldSeconds` hold, like the push) | the same ✅/❌ message the channels get |
 
 The screen's options, nested under `screen`:
@@ -96,6 +96,8 @@ The screen's options, nested under `screen`:
 ```
 
 The screen is sent only to its own topic, never to the channels; the page's top switch (`enabled: false`) or `screen.enabled: false` turns it off. A subagent's steps are left out, like its pushes.
+
+Several Claude Code sessions can run at once on the one topic. Each is its own turn, keyed by magpie's session id: its own `turn` id, its own `seq` (1, 2, …), its own heartbeat and its own `project` / `session` on every event. Every title ends with the project, and `screen.mjs` tags each line `[project#turn]` (colored per turn) while more than one turn is open, so interleaved events of different sessions don't get mixed up:
 
 ### Structured events
 

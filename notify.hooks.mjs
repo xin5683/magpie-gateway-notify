@@ -146,6 +146,9 @@ const viaOf = (ctx) => {
 }
 const agentLabel = (agent) => names[agent] ?? (agent ? agent[0].toUpperCase() + agent.slice(1) : "Agent")
 const projectOf = (turn) => turn.cwd ? turn.cwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop() : ""
+// every screen title ends with the project, so several sessions running at
+// once on the same topic can still be told apart in the ntfy app
+const titled = (title, turn) => { const p = projectOf(turn); return p ? `${title} · ${p}` : title }
 const oneLine = (s, max) => {
   const flat = String(s ?? "").replace(/\s+/g, " ").trim()
   return max > 0 && flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
@@ -470,7 +473,7 @@ function screenStart(o, ch, turn, restarted) {
 
 function screenTool(o, ch, turn, calls) {
   const distinct = [...new Set(calls.map((c) => c.name || "tool"))]
-  const title = `🔧 ${distinct.join(" + ")}${calls.length > distinct.length ? ` ×${calls.length}` : ""}`
+  const title = titled(`🔧 ${distinct.join(" + ")}${calls.length > distinct.length ? ` ×${calls.length}` : ""}`, turn)
   const listed = calls.map((c) => ({ name: c.name || "tool", brief: o.screen.showInputs ? toolBrief(c.name, c.input, 160) : "" }))
   const lines = []
   for (const c of listed) if (c.brief) lines.push(distinct.length > 1 ? `${c.name}: ${c.brief}` : c.brief)
@@ -481,14 +484,14 @@ function screenResume(o, ch, turn, names, elapsed) {
   const w = words[o.lang]
   const ms = Math.max(0, elapsed)
   const label = names.join(" + ")
-  sendScreen(o, ch, turn, "resume", `💭 ${w.thinking}`, label ? `${label} · ${duration(ms, w)}` : "", {
+  sendScreen(o, ch, turn, "resume", titled(`💭 ${w.thinking}`, turn), label ? `${label} · ${duration(ms, w)}` : "", {
     tool: label, tools: names, elapsedMs: ms, seconds: Math.round(ms / 1000),
   }, 2, ["thought_balloon"])
 }
 
 function screenWaiting(o, ch, turn) {
   const w = words[o.lang]
-  sendScreen(o, ch, turn, "waiting", `⏳ ${w.waiting}`, `${w.background}: ${turn.background.size}`, { background: turn.background.size }, 2, ["hourglass_flowing_sand"])
+  sendScreen(o, ch, turn, "waiting", titled(`⏳ ${w.waiting}`, turn), `${w.background}: ${turn.background.size}`, { background: turn.background.size }, 2, ["hourglass_flowing_sand"])
 }
 
 function screenHeartbeat(o, ch, turn, t) {
@@ -500,7 +503,7 @@ function screenHeartbeat(o, ch, turn, t) {
   if (turn.model) lines.push(`${w.model}: ${turn.model}`)
   const q = o.screen.showQuery ? oneLine(turn.query, 200) : ""
   if (q) lines.push("", q)
-  sendScreen(o, ch, turn, "heartbeat", `⏱ ${w.running} · ${duration(elapsed, w)}`, lines.join("\n"), {
+  sendScreen(o, ch, turn, "heartbeat", titled(`⏱ ${w.running} · ${duration(elapsed, w)}`, turn), lines.join("\n"), {
     state, ...(tool ? { tool } : {}), elapsedMs: elapsed, seconds: Math.round(elapsed / 1000),
     ...(o.screen.showQuery ? { query: q } : {}),
   }, 2, ["stopwatch"])
