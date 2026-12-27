@@ -246,17 +246,28 @@ export function recap(body, protocol) {
 //   does the English of these instructions.
 // The claude 2.1.358 binary keeps that ask and adds <current_title> (the
 // title the session already has) and <taken_title> (another open session's
-// title) blocks and the "Keep technical terms and code identifiers in their
-// original form." line. A real 2.1.358 title request (SDK mode, the
-// generate_session_title control request) carries a system prompt that
-// begins "You are naming a coding session so the user can pick it out of a
-// long list of sessions." and ends "Return JSON with a single \"title\"
-// field."; its user message holds the session inside <session>…</session>
-// (after a <tools-used-before-summary> line) followed by the same ask; its
-// reply is a message with end_turn whose text is {"title":"…"}.
+// title) blocks, the "When <current_title> is given…" update ask and the
+// "Keep technical terms and code identifiers in their original form." line.
+// A real 2.1.358 title request (SDK mode, the generate_session_title control
+// request) carries a system prompt that begins "You are naming a coding
+// session so the user can pick it out of a long list of sessions." and ends
+// "Return JSON with a single \"title\" field."; its user message holds the
+// session inside <session>…</session> (after a <tools-used-before-summary>
+// line) followed by the same ask; its reply is a message with end_turn whose
+// text is {"title":"…"}.
+// 2.1.358 also has a second naming call (fixtures/claude-2.1.358/
+// session-name-01.json, captured from the TUI when plan mode is left): no
+// tools, a system prompt beginning "Generate a short kebab-case name (2-4
+// words)", the conversation inside <conversation>…</conversation> and a
+// reply of {"name":"…"}; Claude Code writes that name over the session's
+// title.
 const TITLE_ASK = "Write the title in the predominant language of the session"
 const TITLE_NAMING = "You are naming a coding session"
+const TITLE_KEBAB = "Generate a short kebab-case name"
+const TITLE_UPDATE = "When <current_title> is given"
+const TITLE_TAKEN = "Another open session is already called what <taken_title> says"
 const TITLE_SESSION = /<session>[\s\S]*<\/session>/
+const TITLE_CONVO = /<conversation>[\s\S]*<\/conversation>/
 // the title the session already has, and another open session's title
 const TITLE_TAGS = [/<current_title>[\s\S]*<\/current_title>/, /<taken_title>[\s\S]*<\/taken_title>/]
 
@@ -265,21 +276,26 @@ const systemText = (body) => !isObj(body) ? ""
   : typeof body.system === "string" ? body.system
   : Array.isArray(body.system) ? body.system.map((p) => typeof p === "string" ? p : isObj(p) && typeof p.text === "string" ? p.text : "").join("\n")
   : ""
+// the text of every message, whatever its role
+const messageText = (body) => !isObj(body) || !Array.isArray(body.messages) ? ""
+  : body.messages.map((m) => isObj(m) ? texts(m.content).join("\n") : "").join("\n")
 
 // titleAsk: the request asks Claude Code's model for the session's title;
 // it neither opens nor closes a turn (it has no tools, as progressSummary
-// and recap don't). The ask sits in the user message and, in 2.1.358, the
-// system prompt names the coding session, so both are read (the request
-// sizes the gateway logged for 2.1.358 differ between a first title and an
-// update, as if the instructions moved between the two).
+// and recap don't). The first title and the update carry the ask and/or the
+// <session> / <current_title> / <taken_title> tags; the kebab-case name
+// carries its own system prompt and <conversation>.
 export function titleAsk(body, protocol) {
   if (protocol !== "anthropic" || hasTools(body, protocol)) return false
-  const t = firstWords(body, protocol)
-  if (!t) return false
   const sys = systemText(body)
-  const all = sys ? `${sys}\n${t}` : t
-  if (!TITLE_SESSION.test(all)) return false
-  return all.includes(TITLE_ASK) || all.includes(TITLE_NAMING) || TITLE_TAGS.some((re) => re.test(all))
+  const said = messageText(body)
+  if (sys.includes(TITLE_KEBAB) && TITLE_CONVO.test(said)) return true
+  if (!said.trim()) return false
+  const all = sys ? `${sys}\n${said}` : said
+  const tagged = TITLE_TAGS.some((re) => re.test(all))
+  const marked = all.includes(TITLE_ASK) || all.includes(TITLE_NAMING) || all.includes(TITLE_UPDATE) || all.includes(TITLE_TAKEN)
+  if (!marked && !tagged) return false
+  return tagged || TITLE_SESSION.test(all) || TITLE_CONVO.test(all)
 }
 
 // Claude Code's background agents. The Agent tool can return at once ("Async
@@ -444,6 +460,39 @@ export function toolBrief(name, input, max = 120) {
   s = s.replace(/\s+/g, " ").trim()
   if (max > 0 && s.length > max) s = `${s.slice(0, max - 1)}…`
   return s
+}
+
+// usageOf: the token counts a reply reports, in one shape for all four APIs:
+// { input, output, cacheRead, cacheWrite } (non-negative integers). input is
+// the prompt tokens sent fresh (uncached): Anthropic reports it so already;
+// OpenAI's and Gemini's prompt counts include the cached ones, which are
+// taken out. null when the reply reports no usage.
+export function usageOf(reply, protocol) {
+  if (!isObj(reply) || reply.error) return null
+  const n = (v) => { const x = Number(v); return Number.isFinite(x) && x > 0 ? Math.round(x) : 0 }
+  const u = (v) => isObj(v) ? v : {}
+  let input = 0, output = 0, cacheRead = 0, cacheWrite = 0
+  if (protocol === "anthropic") {
+    const x = u(reply.usage)
+    input = n(x.input_tokens); output = n(x.output_tokens)
+    cacheRead = n(x.cache_read_input_tokens); cacheWrite = n(x.cache_creation_input_tokens)
+  } else if (protocol === "gemini") {
+    const x = u(reply.usageMetadata)
+    const prompt = n(x.promptTokenCount)
+    cacheRead = n(x.cachedContentTokenCount)
+    input = Math.max(0, prompt - cacheRead); output = n(x.candidatesTokenCount)
+  } else if (protocol === "responses") {
+    const x = u(reply.usage)
+    const prompt = n(x.input_tokens)
+    cacheRead = n(u(x.input_tokens_details).cached_tokens)
+    input = Math.max(0, prompt - cacheRead); output = n(x.output_tokens)
+  } else { // chat
+    const x = u(reply.usage)
+    const prompt = n(x.prompt_tokens)
+    cacheRead = n(u(x.prompt_tokens_details).cached_tokens)
+    input = Math.max(0, prompt - cacheRead); output = n(x.completion_tokens)
+  }
+  return input + output + cacheRead + cacheWrite ? { input, output, cacheRead, cacheWrite } : null
 }
 
 // subagent: the request says itself that a subagent sends it. Codex marks

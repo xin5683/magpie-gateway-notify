@@ -25,6 +25,8 @@ function titleFromJson(text) {
   try {
     const j = JSON.parse(t)
     if (typeof j?.title === "string") return j.title
+    // Claude Code 2.1.358's kebab-case session name (session-name-01.json)
+    if (typeof j?.name === "string") return j.name
   } catch {}
   return null
 }

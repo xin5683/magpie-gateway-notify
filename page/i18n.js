@@ -23,6 +23,7 @@
     "Status screen (ntfy)": { zh: "状态屏幕（ntfy）", "zh-TW": "狀態螢幕（ntfy）", ja: "ステータス画面（ntfy）", de: "Statusbildschirm (ntfy)" },
     "Status screen on": { zh: "开启状态屏幕", "zh-TW": "開啟狀態螢幕", ja: "ステータス画面をオン", de: "Statusbildschirm an" },
     "Heartbeat every (seconds, 0 off)": { zh: "心跳间隔（秒，0 关闭）", "zh-TW": "心跳間隔（秒，0 關閉）", ja: "ハートビート間隔（秒、0 でオフ）", de: "Herzschlag alle (Sekunden, 0 aus)" },
+    "Context window (tokens, 0 off)": { zh: "上下文窗口（tokens，0 关闭）", "zh-TW": "上下文視窗（tokens，0 關閉）", ja: "コンテキストウィンドウ（tokens、0 でオフ）", de: "Kontextfenster (Tokens, 0 aus)" },
     "Show what was asked": { zh: "显示提问内容", "zh-TW": "顯示提問內容", ja: "質問内容を表示", de: "Gestellte Frage anzeigen" },
     "Show tool inputs": { zh: "显示工具入参", "zh-TW": "顯示工具參數", ja: "ツール入力を表示", de: "Tool-Eingaben anzeigen" },
     "Payload format": { zh: "消息格式", "zh-TW": "訊息格式", ja: "メッセージ形式", de: "Nachrichtenformat" },

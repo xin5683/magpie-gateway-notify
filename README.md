@@ -69,6 +69,7 @@ Besides the push that closes a turn, the plugin can publish every step of a runn
 [14:03:02] ● ✅ Claude Code 完成 · my-project
           用时 51 秒
           模型: rock5b/anthropic/deepseek-v4.1-flash-1214[1m]
+          上下文: 169,676 tokens · 缓存命中: 93.8%
 ```
 
 Events (not gated by `minMinutes` or `cooldownSeconds`; those are for the closing push):
@@ -76,12 +77,14 @@ Events (not gated by `minMinutes` or `cooldownSeconds`; those are for the closin
 | event | when | shows |
 |---|---|---|
 | start | a turn opens (your words reach the model) or you send a new message mid-turn | `▶ <agent> · <project>`, the model, where the request came from (`caller.via`), and with `showQuery` your question and the session title once known |
-| title | Claude Code's automatic session title: generated at the start, and again when the conversation moves to another subject (asking again and getting the same title sends nothing; `showQuery` off leaves it out) | `🏷️ <session title> · <project>`, the new `sessionTitle` and, when it changed, `previousTitle`; later events of that session carry `sessionTitle` too |
+| title | Claude Code's automatic session title: the initial title at the start, and the kebab-case session name Claude Code asks for when the conversation is renamed (seen after leaving plan mode; it replaces the earlier title, so the event carries `previousTitle`; asking again and getting the same title sends nothing; `showQuery` off leaves it out) | `🏷️ <session title> · <project>`, the new `sessionTitle` and, when it changed, `previousTitle`; later events of that session carry `sessionTitle` too |
 | tool | the model's reply asks for tools | `🔧 <Tool> ×n · <project>`, and with `showInputs` each call's brief: Bash's command, Read/Write/Edit's file, Grep/Glob's pattern, WebFetch's url, WebSearch's query, Agent's description, any other tool's arguments as JSON |
 | resume | the next request carries the tool result: the tool is done and the model thinks again | `💭 thinking · <project>`, with the tool and how long it ran |
 | waiting | the reply ended, but the Claude Code background agents it launched are still running | `⏳ waiting for background agents · <project>` |
 | heartbeat | every `heartbeatSeconds` while the turn is quiet (`0` turns it off) | `⏱ running · <elapsed> · <project>`, the current step, and with `showQuery` your question |
 | done / failed | the turn ends (a failure after the `failureHoldSeconds` hold, like the push) | the same ✅/❌ message the channels get |
+
+Once the turn has a model reply, every event of it also carries the context and cache figures of that latest reply: `contextTokens` (prompt + cache reads + cache writes + output tokens), `inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens` and `cacheHitPercent` (`cacheReadTokens / (inputTokens + cacheReadTokens + cacheWriteTokens) × 100`). With `contextWindow` set (tokens, `0` turns it off) they are joined by `contextWindow` and `contextPercent` (`contextTokens / contextWindow × 100`). The human text shows the same as one line, e.g. `Context: 169,676 tokens · Cache hit: 93.8%`. These are counts from the gateway's own reply, not estimates; the same numbers go into the ending push's body.
 
 The screen's options, nested under `screen`:
 
@@ -94,7 +97,8 @@ The screen's options, nested under `screen`:
   "heartbeatSeconds": 60,    // 0 turns the heartbeat off
   "showQuery": true,         // include your last question (ctx.query) and Claude Code's session title
   "showInputs": true,        // include the brief tool inputs (file paths, commands, …)
-  "format": "json"           // "json": the message is the event as JSON; "text": human lines
+  "format": "json",          // "json": the message is the event as JSON; "text": human lines
+  "contextWindow": 0         // tokens, 0 off: adds contextWindow + contextPercent to events and the %
 }
 ```
 
@@ -110,7 +114,7 @@ Every message on the topic is a structured event. The ntfy envelope is JSON as a
 {"v":1,"kind":"tool","seq":2,"time":1798337300000,"turn":"k3f9a1x2","agent":"claude","agentName":"Claude Code","model":"rock5b/anthropic/deepseek-v4.1-flash-1214[1m]","project":"my-project","cwd":"/home/ted/code/my-project","via":["xinhe-pc"],"session":"d34b8b92-…","tools":["Bash"],"count":1,"calls":[{"name":"Bash","brief":"npm test"}],"title":"🔧 Bash","text":"npm test"}
 ```
 
-Every event has: `v` (schema version, 1), `kind` (`start`, `title`, `tool`, `resume`, `waiting`, `heartbeat`, `done`, `failed`), `seq` (1, 2, … within the turn), `time` (ms since the epoch), `turn` (opaque id of the turn: the same for all its events; a new one when the next run starts, while a new message mid-turn keeps it and sends `start` with `restarted: true`), `agent` and `agentName`, `model`, `project` and `cwd`, `via` (the computers the request came through, `[]` on the gateway's own computer), `session` (the agent's session id), `sessionTitle` (once Claude Code has named the session, with `showQuery` on: every later event of it carries the latest title), and the human `title` and `text` the terminal viewer shows (`text` is the `message` of `format: "text"`). Then, by kind:
+Every event has: `v` (schema version, 1), `kind` (`start`, `title`, `tool`, `resume`, `waiting`, `heartbeat`, `done`, `failed`), `seq` (1, 2, … within the turn), `time` (ms since the epoch), `turn` (opaque id of the turn: the same for all its events; a new one when the next run starts, while a new message mid-turn keeps it and sends `start` with `restarted: true`), `agent` and `agentName`, `model`, `project` and `cwd`, `via` (the computers the request came through, `[]` on the gateway's own computer), `session` (the agent's session id), `sessionTitle` (once Claude Code has named the session, with `showQuery` on: every later event of it carries the latest title), optional context/cache fields (`contextTokens`, `inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `cacheHitPercent`, plus `contextWindow`/`contextPercent` when `contextWindow` is set; present once the turn has had a model reply), and the human `title` and `text` the terminal viewer shows (`text` is the `message` of `format: "text"`). Then, by kind:
 
 | kind | own fields |
 |---|---|
@@ -194,7 +198,7 @@ The plugin has a page in magpie's sidebar (Plugins group): add, edit and pause c
   "lang": "en",                    // "en" or "zh"
   "screen": {                      // the status screen: every step of a running turn on an ntfy topic
     "enabled": false, "server": "", "topic": "", "token": "",
-    "heartbeatSeconds": 60, "showQuery": true, "showInputs": true, "format": "json"
+    "heartbeatSeconds": 60, "showQuery": true, "showInputs": true, "format": "json", "contextWindow": 0
   }
 }
 ```
@@ -217,4 +221,4 @@ One of magpie's asynchronous gateway hooks (`magpie.hooks`, Magpie 0.1.1273 or n
 bun test
 ```
 
-The tests run the hooks as the gateway calls them, with every channel faked: no network and no account. Compaction and background agents are tested on request bodies recorded from the real `claude` 2.1.316 (`fixtures/claude-2.1.316`, long system reminders and tool schemas cut short, block order and shape as sent): `claude -p` (and the interactive TUI, which sends the same) with a sandbox `HOME` / `CLAUDE_CONFIG_DIR` and `ANTHROPIC_BASE_URL` at a local recording endpoint that scripts the replies, no API key needed. Codex compaction and subagents are tested the same way on bodies from the real `codex` 0.166.0 (`fixtures/codex-0.166.0`, developer instructions and tool schemas cut): `codex exec` with a custom provider (local compaction) and with `openai_base_url` (remote compaction), and the TUI for a subagent that outlives its parent's turn. The `agent-busy`, `agent-two`, `workflow`, `bash-background`, `agent-foreground`, `agent-interim`, `sendmessage` and `late-message` fixtures are whole runs, every request in the order sent (the last three from the TUI, so Claude Code stays up for the agent's second notification). The same rigs re-recorded them against `claude` 2.1.325 (`fixtures/claude-2.1.325`: a background agent with its progress-summary requests, from the TUI, which turns them on; an interim agent; `SendMessage` to a finished and to a running agent; `/compact` twice in a row and `/compact` again after a message, from the TUI; auto-compaction with `CLAUDE_CODE_AUTO_COMPACT_WINDOW`) and `codex` 0.169.0 (`fixtures/codex-0.169.0`, with the request headers that mark subagents: a plain turn, a subagent waited for and one that outlives its parent's turn and rides in with your next message, local and remote compaction, a message queued with Tab and one steered into a running turn). `fixtures/claude-2.1.330` holds a background agent's run from the TUI twice: once with the transcript-forked summaries, once with the notes-based ones (an `sk-ant-api…` shaped key, so the small fast model writes them).
+The tests run the hooks as the gateway calls them, with every channel faked: no network and no account. Compaction and background agents are tested on request bodies recorded from the real `claude` 2.1.316 (`fixtures/claude-2.1.316`, long system reminders and tool schemas cut short, block order and shape as sent): `claude -p` (and the interactive TUI, which sends the same) with a sandbox `HOME` / `CLAUDE_CONFIG_DIR` and `ANTHROPIC_BASE_URL` at a local recording endpoint that scripts the replies, no API key needed. Codex compaction and subagents are tested the same way on bodies from the real `codex` 0.166.0 (`fixtures/codex-0.166.0`, developer instructions and tool schemas cut): `codex exec` with a custom provider (local compaction) and with `openai_base_url` (remote compaction), and the TUI for a subagent that outlives its parent's turn. The `agent-busy`, `agent-two`, `workflow`, `bash-background`, `agent-foreground`, `agent-interim`, `sendmessage` and `late-message` fixtures are whole runs, every request in the order sent (the last three from the TUI, so Claude Code stays up for the agent's second notification). The same rigs re-recorded them against `claude` 2.1.325 (`fixtures/claude-2.1.325`: a background agent with its progress-summary requests, from the TUI, which turns them on; an interim agent; `SendMessage` to a finished and to a running agent; `/compact` twice in a row and `/compact` again after a message, from the TUI; auto-compaction with `CLAUDE_CODE_AUTO_COMPACT_WINDOW`) and `codex` 0.169.0 (`fixtures/codex-0.169.0`, with the request headers that mark subagents: a plain turn, a subagent waited for and one that outlives its parent's turn and rides in with your next message, local and remote compaction, a message queued with Tab and one steered into a running turn). `fixtures/claude-2.1.330` holds a background agent's run from the TUI twice: once with the transcript-forked summaries, once with the notes-based ones (an `sk-ant-api…` shaped key, so the small fast model writes them). `fixtures/claude-2.1.358/session-name-01.json` is Claude Code 2.1.358's kebab-case session-name request, captured from the TUI through a recording proxy right after a plan-mode exit was approved; its reply is `{"name":"…"}`.

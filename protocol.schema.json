@@ -48,7 +48,15 @@
     "background": { "type": "integer", "minimum": 1, "description": "waiting 专用：仍在运行的后台代理数量" },
     "state": { "enum": ["tool", "waiting", "thinking"], "description": "heartbeat 专用：当前状态" },
     "ok": { "type": "boolean", "description": "done / failed 专用：done 为 true，failed 为 false" },
-    "excerpt": { "type": "string", "description": "done / failed：最终回答摘要（includeText 开且有文本时出现）" }
+    "excerpt": { "type": "string", "description": "done / failed：最终回答摘要（includeText 开且有文本时出现）" },
+    "contextTokens": { "type": "integer", "minimum": 0, "description": "回合最近一次模型回复后的上下文占用（tokens）= inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens；该回合还没有收到任何回复时不出现" },
+    "inputTokens": { "type": "integer", "minimum": 0, "description": "最近一次回复的新输入 tokens（未命中缓存的 prompt）" },
+    "outputTokens": { "type": "integer", "minimum": 0, "description": "最近一次回复的输出 tokens" },
+    "cacheReadTokens": { "type": "integer", "minimum": 0, "description": "最近一次回复命中缓存的 tokens（cache read）" },
+    "cacheWriteTokens": { "type": "integer", "minimum": 0, "description": "最近一次回复写入缓存的 tokens（cache write / cache creation）" },
+    "cacheHitPercent": { "type": "number", "minimum": 0, "maximum": 100, "description": "当前会话的缓存命中率（%）= cacheReadTokens / (inputTokens + cacheReadTokens + cacheWriteTokens) × 100，保留 1 位小数" },
+    "contextWindow": { "type": "integer", "minimum": 1, "description": "仅当 screen.contextWindow 配置为大于 0 时出现：配置的上下文窗口大小（tokens）" },
+    "contextPercent": { "type": "number", "minimum": 0, "maximum": 100, "description": "仅当 screen.contextWindow 大于 0 时出现：contextTokens / contextWindow × 100，保留 1 位小数" }
   },
   "allOf": [
     {

@@ -26,7 +26,7 @@ start (seq 1) → tool (2) → resume (3) → tool (4) → resume (5) → … �
 会话标题生成或更新时，任意位置穿插 title（通常紧跟 start）
 ```
 
-每条事件都附带同样的上下文，不需要自己拼：`turn`（回合 id）、`seq`（回合内序号）、`time`（毫秒时间）、`agent` / `agentName`、`model`、`project` / `cwd`、`via`（来源电脑）、`session`，已知会话标题时还会带上 `sessionTitle`，以及可读的 `title` / `text`。字段细节见 §4、§5。
+每条事件都附带同样的上下文，不需要自己拼：`turn`（回合 id）、`seq`（回合内序号）、`time`（毫秒时间）、`agent` / `agentName`、`model`、`project` / `cwd`、`via`（来源电脑）、`session`，已知会话标题时还会带上 `sessionTitle`，以及可读的 `title` / `text`。回合收到第一次模型回复后，每条事件还会附带**已用上下文**与**缓存命中率**：`contextTokens`、`cacheHitPercent` 及原始计数 `inputTokens` / `outputTokens` / `cacheReadTokens` / `cacheWriteTokens`；配置了 `screen.contextWindow`（大于 0）时再带 `contextWindow` / `contextPercent`（见 §4）。字段细节见 §4、§5。
 
 **不提交的内容**（设计上刻意排除）：
 
@@ -101,6 +101,16 @@ const event = JSON.parse(envelope.message)   // 结构化事件
 | `sessionTitle` | string | **可选**：该会话的标题（Claude Code 自动为会话生成的名字）。只在已知该会话标题时出现：`title` 事件里是新标题，之后该会话的所有事件都带最近的标题。`showQuery: false` 时不采集，字段始终不出现 |
 | `title` | string | 可读标题（与 `envelope.title` 相同；以 ` · <project>` 结尾，没有项目时不加） |
 | `text` | string | 可读正文（`format: "text"` 时的 `message`）；可能为 `""` 或某些事件没有 |
+| `contextTokens` | integer ≥ 0 | **可选**：回合最近一次模型回复后的上下文占用（tokens）= `inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens`。该回合还没收到任何回复时不出现 |
+| `inputTokens` | integer ≥ 0 | **可选**：最近一次回复的新输入 tokens（未命中缓存的 prompt；OpenAI / Gemini 的 prompt 计数包含缓存部分，已扣除） |
+| `outputTokens` | integer ≥ 0 | **可选**：最近一次回复的输出 tokens |
+| `cacheReadTokens` | integer ≥ 0 | **可选**：最近一次回复命中缓存的 tokens（cache read） |
+| `cacheWriteTokens` | integer ≥ 0 | **可选**：最近一次回复写入缓存的 tokens（cache write / cache creation）；OpenAI、Gemini 没有这个计数，为 0 |
+| `cacheHitPercent` | number 0–100 | **可选**：当前会话的缓存命中率（%）= `cacheReadTokens / (inputTokens + cacheReadTokens + cacheWriteTokens) × 100`，保留 1 位小数 |
+| `contextWindow` | integer ≥ 1 | **可选**：仅当 `screen.contextWindow` 配置为大于 0 时出现，即配置的上下文窗口大小（tokens） |
+| `contextPercent` | number 0–100 | **可选**：仅当配置了 `screen.contextWindow` 时出现，= `contextTokens / contextWindow × 100`，保留 1 位小数 |
+
+**上下文与缓存字段**来自该回合最近一次模型回复的 `usage`（Anthropic 的 `input_tokens` / `output_tokens` / `cache_read_input_tokens` / `cache_creation_input_tokens`，以及 OpenAI Chat、OpenAI Responses、Gemini 的对应字段）。它们描述的是**最近一次回复时**这次会话的上下文占用与缓存命中情况，不是历史累计：回合内每次收到回复都会刷新，之后的事件（包括 `tool`、`resume`、`heartbeat`、`done`）带最新值；`title` 事件如果在该回合中发出也带当时的值。`failed` 回合保留失败前最后一次成功回复的数字；只有数字，不受 `showQuery` / `showInputs` 隐私开关影响。窗口大小因模型而异且网关请求里不一定携带，所以 `contextPercent` 需要自己在 `screen.contextWindow` 里配置（如 `200000` 或 `1000000`）。
 
 **回合（turn）与 `seq` 规则**：
 
@@ -131,12 +141,18 @@ const event = JSON.parse(envelope.message)   // 结构化事件
 
 ### `title` — 会话标题
 
-Claude Code 运行过程中会自动给会话起标题（开场时一次，之后随对话主题变化再更新）。它用一个不带工具的小请求问模型要标题，插件捕捉这次请求的回复并发出 `title` 事件：
+Claude Code 运行过程中会自动给会话起标题，并用一个不带工具的小请求问模型要标题。2.1.358 有两次不同措辞的命名请求，插件都识别：
+
+- **初始标题**（`<session>` 块）：会话开场时一次，系统提示以 `You are naming a coding session` 开头，用户消息里带 `<session>…</session>`，回复是 `{"title":"…"}`（或升级时带 `<current_title>` / `<taken_title>` 的变体）。
+- **kebab-case 会话名**（`<conversation>` 块）：系统提示以 `Generate a short kebab-case name (2-4 words)` 开头，用户消息是 `<conversation>…</conversation>`，回复是 `{"name":"…"}`。实测在退出计划模式（批准 `ExitPlanMode`）之后触发；得到的新名字会**替换**之前的标题（例如 `通知插件 LCD 状态` → `notify-gateway-lcd-simulator`），插件把它当作标题更新发出。
+
+插件捕捉这些请求的回复并发出 `title` 事件：
 
 - **首次生成**标题时发一条；之后标题被改成不同的内容时再发一条（带 `previousTitle`）。Claude Code 再次询问但得到相同标题时不重复发。
+- 标题生成由 Claude Code 自己决定时机：初始标题在 TUI 会话开场时几乎必然发出（SDK / `-p` 非交互模式不会自动生成），kebab-case 改名只在特定操作后出现，短会话可能没有；`showQuery: false` 时整体关闭。
 - 属于会话（`session`），不是回合步骤：不开启也不结束回合，可能穿插在回合的任意位置（通常紧跟 `start`），也可能在回合 `done` 之后才到（见 §4 的规则）。
 - 发出后，该会话之后的所有事件都带 `sessionTitle` 字段；同一会话的新回合 `start` 的正文里也会列出会话标题。
-- `previousTitle`、标题回复失败、回复为空、或 `screen.showQuery` 为 `false` 时不发（标题由对话内容概括而来，随 `showQuery` 一起关闭）。
+- 标题回复失败、回复为空、或 `screen.showQuery` 为 `false` 时不发（标题由对话内容概括而来，随 `showQuery` 一起关闭）。
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
@@ -181,8 +197,10 @@ Claude Code 运行过程中会自动给会话起标题（开场时一次，之�
 信封：priority `2`，tags `["thought_balloon"]`。
 
 ```json
-{"v":1,"kind":"resume","seq":3,"time":1798338415796,"turn":"ghux97","…":"…","tool":"Bash","tools":["Bash"],"elapsedMs":758,"seconds":1,"title":"💭 继续思考 · magpie-gateway-notify","text":"Bash · 1 秒"}
+{"v":1,"kind":"resume","seq":3,"time":1798338415796,"turn":"ghux97","…":"…","contextTokens":169676,"inputTokens":10489,"outputTokens":915,"cacheReadTokens":158272,"cacheWriteTokens":0,"cacheHitPercent":93.8,"tool":"Bash","tools":["Bash"],"elapsedMs":758,"seconds":1,"title":"💭 继续思考 · magpie-gateway-notify","text":"Bash · 1 秒"}
 ```
+
+`resume`、`tool`、`heartbeat`、`done`、`title` 等事件只要该回合已收到过模型回复，就都带 `contextTokens` 及原始计数（上例是 1M 窗口模型的一次真实回复；配置 `screen.contextWindow` 后会再带 `contextWindow` 与 `contextPercent`）。
 
 ### `waiting` — 等待后台代理
 
@@ -257,6 +275,7 @@ ntfy 优先级（1 最低 … 5 最高）与 tags：
 - **去重**：按信封 `id` 去重；同一 `turn` 里已见过的 `seq` 可忽略。
 - **归类**：`turn` 是一次运行；`session` 归并同一 agent 会话的多次运行；`via` + `project` 表示运行发生在哪台电脑、哪个目录。
 - **会话标题**：`session` 的当前标题取该会话最新的 `title` 事件（按 `time`），或任意事件上的 `sessionTitle` 字段（已带最近标题，无需自己拼）。`title` 事件不开启也不结束回合，判断回合状态时忽略它即可；它可以出现在 `done`/`failed` 之后，不算新回合。
+- **上下文与缓存**：同一 `turn` 里取 `seq` 最大（或 `time` 最新）的带 `contextTokens` 的事件，就是该回合最近一次模型回复后的上下文占用与缓存命中率；这些字段只描述当前回合的最新一次回复，不做跨回合累加。想换算成窗口占比，消费端可自己拿 `contextTokens / 窗口大小` 计算，或配置 `screen.contextWindow` 让插件直接给出 `contextPercent`。它们只有数字，不受 `showQuery` / `showInputs` 影响。
 - **完整性**：一个回合可能没有 `tool`/`resume`（纯文本回答），可能没有 `waiting`，也可能直接 `start → done`；`title` 事件可能有也可能没有、位置不固定。正常结束一定有且只有一条终态事件 `done` 或 `failed`。没有任何终态事件的回合表示被中断（插件宿主重启、magpie 重启、连接中断）。
 - **隐私开关只删字段，不改变其它事件的 kind 和 seq**：`showQuery: false` → 没有 `query`，并且不采集会话标题（没有 `title` 事件，所有事件都没有 `sessionTitle`）；`showInputs: false` → 所有 `calls[].brief` 为 `""`；`includeText: false` → 没有 `excerpt`。
 - **判断是否结构化**：仅当 `screen.format` 为 `"json"`（默认）时，`JSON.parse(envelope.message)` 得到的对象才有 `v` 和 `kind`。`format: "text"` 时消息只是人类可读的 `text`。
@@ -336,4 +355,4 @@ for await (const chunk of res.body) {
 
 ## 10. 版本
 
-`v` 是事件对象的协议版本，当前为 `1`。在 `v: 1` 内可能新增可选字段或新的 `kind` 值：消费端必须忽略不认识的字段和 `kind`。不兼容的变更会提升 `v`。信封格式属于 ntfy 自身，不受 `v` 约束。
+`v` 是事件对象的协议版本，当前为 `1`。在 `v: 1` 内可能新增可选字段或新的 `kind` 值：消费端必须忽略不认识的字段和 `kind`（例如 `contextTokens`、`cacheHitPercent`、`contextWindow`、`contextPercent` 等都是 `v: 1` 内新增的可选字段）。不兼容的变更会提升 `v`。信封格式属于 ntfy 自身，不受 `v` 约束。

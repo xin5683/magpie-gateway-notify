@@ -9,7 +9,7 @@
 
   var DEFAULTS = { enabled: true, channels: [], minMinutes: 3, cooldownSeconds: 30, errors: true, agents: [], allOrigins: false, includeText: false, accounts: true, lang: "en" }
   // the status screen's options, nested under "screen"
-  var SCREEN = { enabled: false, server: "", topic: "", token: "", heartbeatSeconds: 60, showQuery: true, showInputs: true, format: "json" }
+  var SCREEN = { enabled: false, server: "", topic: "", token: "", heartbeatSeconds: 60, showQuery: true, showInputs: true, format: "json", contextWindow: 0 }
   var FORMATS = [["json", "JSON (structured)"], ["text", "Text (readable everywhere)"]]
   // kind -> { name, fields: [key, label, kind, required] }
   var KINDS = {
@@ -45,6 +45,7 @@
     r.agents = Array.isArray(r.agents) ? r.agents.map(String) : typeof r.agents === "string" && r.agents ? r.agents.split(",").map(function (s) { return s.trim() }).filter(Boolean) : []
     r.screen = Object.assign({}, SCREEN, r.screen && typeof r.screen === "object" ? r.screen : {})
     r.screen.heartbeatSeconds = Number(r.screen.heartbeatSeconds) || 0
+    r.screen.contextWindow = Number(r.screen.contextWindow) || 0
     r.screen.format = r.screen.format === "text" ? "text" : "json"
     return r
   }
@@ -242,6 +243,7 @@
     sb.appendChild(textRow("Topic", "topic", draft.screen))
     sb.appendChild(textRow("Token", "token", draft.screen, "", true))
     sb.appendChild(numberRow("Heartbeat every (seconds, 0 off)", "heartbeatSeconds", draft.screen))
+    sb.appendChild(numberRow("Context window (tokens, 0 off)", "contextWindow", draft.screen))
     sb.appendChild(switchRow("Show what was asked", "showQuery", draft.screen))
     sb.appendChild(switchRow("Show tool inputs", "showInputs", draft.screen))
     var fr = el("div", "row")

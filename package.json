@@ -1,6 +1,6 @@
 {
   "name": "@magpie-community/gateway-notify",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "A push to your phone or team chat when an agent's turn is done or an account is signed out — and a live status screen of every step on an ntfy topic: ntfy, Bark, Gotify, Server酱, Feishu, DingTalk, WeCom, Telegram or a webhook",
   "type": "module",
   "files": ["notify.hooks.mjs", "turn.mjs", "titles.mjs", "channels.mjs", "feishu.mjs", "screen.mjs", "page/*.html", "page/*.js", "page/*.css", "README.md", "PROTOCOL.md", "protocol.schema.json"],
@@ -20,7 +20,7 @@
       "includeText": false,
       "lang": "en",
       "accounts": true,
-      "screen": { "enabled": false, "server": "", "topic": "", "token": "", "heartbeatSeconds": 60, "showQuery": true, "showInputs": true, "format": "json" }
+      "screen": { "enabled": false, "server": "", "topic": "", "token": "", "heartbeatSeconds": 60, "showQuery": true, "showInputs": true, "format": "json", "contextWindow": 0 }
     }
   },
   "engines": { "bun": ">=1.4.2" }

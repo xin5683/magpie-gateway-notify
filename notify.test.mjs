@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test"
 import { createHmac } from "node:crypto"
 import { readFileSync, readdirSync } from "node:fs"
 import { onRequest, onResponse, onSignIn, signInMessage, reset, settled, options, duration, message } from "./notify.hooks.mjs"
-import { opensTurn, ending, hasTools, firstWords, compacting, continued, notificationOnly, background, subagent, progressSummary, recap, titleAsk, toolCalls, toolBrief } from "./turn.mjs"
+import { opensTurn, ending, hasTools, firstWords, compacting, continued, notificationOnly, background, subagent, progressSummary, recap, titleAsk, toolCalls, toolBrief, usageOf } from "./turn.mjs"
 import { send, usable } from "./channels.mjs"
 import { cleanTitle, createTitleBook } from "./titles.mjs"
 import { parseArgs, formatMessage, parsePayload, jsonLine, createRenderer } from "./screen.mjs"
@@ -1205,8 +1205,9 @@ test("the status screen protocol is documented, shipped and matches the events",
   expect(schema.properties.v.const).toBe(1)
   expect(schema.properties.kind.enum).toEqual(["start", "title", "tool", "resume", "waiting", "heartbeat", "done", "failed"])
   expect(schema.required).toEqual(expect.arrayContaining(["v", "kind", "seq", "time", "turn", "agent", "agentName", "model", "project", "cwd", "via", "session", "title", "text"]))
-  // every kind-specific field named in the protocol has a definition
-  for (const f of ["query", "sessionTitle", "previousTitle", "restarted", "tools", "count", "calls", "tool", "elapsedMs", "seconds", "background", "state", "ok", "excerpt"]) expect(schema.properties).toHaveProperty(f)
+  // every kind-specific and optional field named in the protocol has a definition
+  const optional = ["contextTokens", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "cacheHitPercent", "contextWindow", "contextPercent"]
+  for (const f of ["query", "sessionTitle", "previousTitle", "restarted", "tools", "count", "calls", "tool", "elapsedMs", "seconds", "background", "state", "ok", "excerpt", ...optional]) expect(schema.properties).toHaveProperty(f)
   // the title kind requires sessionTitle
   const titleRule = schema.allOf.find((r) => r.if?.properties?.kind?.const === "title")
   expect(titleRule.then.required).toEqual(["sessionTitle"])
@@ -1214,7 +1215,7 @@ test("the status screen protocol is documented, shipped and matches the events",
   const doc = readFileSync(new URL("./PROTOCOL.md", import.meta.url), "utf8")
   for (const k of schema.properties.kind.enum) expect(doc).toContain("`" + k + "`")
   for (const f of schema.required) expect(doc).toContain("`" + f + "`")
-  for (const f of ["sessionTitle", "previousTitle"]) expect(doc).toContain("`" + f + "`")
+  for (const f of ["sessionTitle", "previousTitle", ...optional]) expect(doc).toContain("`" + f + "`")
 })
 
 // ---- claude 2.1.330: progress summaries written from short notes ----
@@ -1299,7 +1300,13 @@ test("toolBrief names what a tool call is about, on one line", () => {
 
 test("status screen: off by default; no topic, no screen; the top switch turns it off", async () => {
   const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"))
-  expect(options(pkg.magpie.options).screen).toEqual({ enabled: false, server: "", topic: "", token: "", heartbeatSeconds: 60, showQuery: true, showInputs: true, format: "json" })
+  expect(options(pkg.magpie.options).screen).toEqual({ enabled: false, server: "", topic: "", token: "", heartbeatSeconds: 60, showQuery: true, showInputs: true, format: "json", contextWindow: 0 })
+  // contextWindow: tokens, 0 off; negative is off too, and it is clamped
+  expect(options({ screen: { contextWindow: 200000 } }).screen.contextWindow).toBe(200000)
+  expect(options({ screen: { contextWindow: "1000000" } }).screen.contextWindow).toBe(1000000)
+  expect(options({ screen: { contextWindow: -5 } }).screen.contextWindow).toBe(0)
+  expect(options({ screen: { contextWindow: "wide" } }).screen.contextWindow).toBe(0)
+  expect(options({ screen: { contextWindow: 1e12 } }).screen.contextWindow).toBe(10_000_000)
   expect(options({ screen: { enabled: true, topic: "t" } }).screen.format).toBe("json") // the default: structured
   expect(options({ screen: { enabled: true, topic: "t", format: "text" } }).screen.format).toBe("text")
   expect(options({ screen: { enabled: true, topic: "t", format: "bogus" } }).screen.format).toBe("json")
@@ -1698,6 +1705,82 @@ test("screen.mjs reads structured events, prints them as lines, and --json as ND
   expect(parseArgs(["--json", "-t", "x"], {}).json).toBe(true)
 })
 
+// ---- context and cache: the latest model reply's usage on every event of the turn ----
+const aUsage = (reply, u) => ({ ...reply, usage: u })
+const USAGE1 = { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 900, cache_creation_input_tokens: 0 }
+const USAGE2 = { input_tokens: 10489, output_tokens: 915, cache_read_input_tokens: 158272, cache_creation_input_tokens: 256 }
+
+test("usageOf reads the token counts of every API's reply, and nothing when it has none", () => {
+  expect(usageOf(aUsage(aFinal, USAGE2), "anthropic")).toEqual({ input: 10489, output: 915, cacheRead: 158272, cacheWrite: 256 })
+  expect(usageOf({ usage: { prompt_tokens: 1000, completion_tokens: 50, prompt_tokens_details: { cached_tokens: 800 } } }, "chat")).toEqual({ input: 200, output: 50, cacheRead: 800, cacheWrite: 0 })
+  expect(usageOf({ usage: { input_tokens: 1200, output_tokens: 70, input_tokens_details: { cached_tokens: 1000 } } }, "responses")).toEqual({ input: 200, output: 70, cacheRead: 1000, cacheWrite: 0 })
+  expect(usageOf({ usageMetadata: { promptTokenCount: 1500, candidatesTokenCount: 33, cachedContentTokenCount: 1200 } }, "gemini")).toEqual({ input: 300, output: 33, cacheRead: 1200, cacheWrite: 0 })
+  // a cached count larger than the prompt never makes the input negative
+  expect(usageOf({ usage: { prompt_tokens: 100, completion_tokens: 1, prompt_tokens_details: { cached_tokens: 150 } } }, "chat")).toEqual({ input: 0, output: 1, cacheRead: 150, cacheWrite: 0 })
+  expect(usageOf(aFinal, "anthropic")).toBeNull()
+  expect(usageOf({ usage: { input_tokens: 0, output_tokens: 0 } }, "anthropic")).toBeNull()
+  expect(usageOf({ usage: { input_tokens: 50, output_tokens: 5 }, error: { message: "x" } }, "anthropic")).toBeNull()
+  expect(usageOf(null, "anthropic")).toBeNull()
+  expect(usageOf({ usage: { input_tokens: "12", output_tokens: -1 } }, "anthropic")).toEqual({ input: 12, output: 0, cacheRead: 0, cacheWrite: 0 })
+})
+
+test("status screen: context and cache fields follow the turn's latest reply", async () => {
+  const o = scrJson({ heartbeatSeconds: 30, contextWindow: 1_000_000 })
+  await exchange("anthropic", aUser, aUsage(aBash, USAGE1), { options: o, query: "fix the test" })
+  let ev = payloads()
+  // the start has had no reply yet: no context fields
+  expect(ev[0]).not.toHaveProperty("contextTokens")
+  expect(ev[0]).not.toHaveProperty("cacheHitPercent")
+  expect(ev[0].text).not.toContain("Context:")
+  expect(ev[1]).toMatchObject({
+    kind: "tool", contextTokens: 1050, inputTokens: 100, outputTokens: 50, cacheReadTokens: 900, cacheWriteTokens: 0,
+    cacheHitPercent: 90, contextWindow: 1_000_000, contextPercent: 0.1,
+  })
+  // a heartbeat while the tool runs carries the same figures in JSON and text
+  await wait(30_000)
+  const hb = payloads().at(-1)
+  expect(hb).toMatchObject({ kind: "heartbeat", contextTokens: 1050, cacheHitPercent: 90, contextWindow: 1_000_000, contextPercent: 0.1 })
+  expect(hb.text).toContain("Context: 1,050 / 1,000,000 tokens (0.1%) · Cache hit: 90%")
+  // the next request's resume shows the figures before it, the done the ones its reply reported
+  clock += 2_000
+  await exchange("anthropic", aResult, aUsage(aFinal, USAGE2), { options: o })
+  ev = payloads()
+  const [resume, done] = ev.slice(-2)
+  expect(resume).toMatchObject({ kind: "resume", contextTokens: 1050, cacheHitPercent: 90 })
+  const last = { contextTokens: 169932, inputTokens: 10489, outputTokens: 915, cacheReadTokens: 158272, cacheWriteTokens: 256, cacheHitPercent: 93.6, contextWindow: 1_000_000, contextPercent: 17 }
+  expect(done).toMatchObject({ kind: "done", ok: true, ...last })
+  expect(done.text).toBe("took 32 s\nModel: claude-opus\nContext: 169,932 / 1,000,000 tokens (17%) · Cache hit: 93.6%")
+  // without a window: no contextWindow / contextPercent; the text keeps the token count alone
+  reset(() => clock, fakeTimers); calls = []
+  await exchange("anthropic", aUser, aUsage(aBash, USAGE1), { options: scrOpts(), query: "fix the test" })
+  clock += 2_000
+  await exchange("anthropic", aResult, aUsage(aFinal, USAGE2), { options: scrOpts() })
+  let b = scrCalls()
+  expect(b[1].message).toBe("npm test") // the tool's text is still just the brief
+  expect(b[3].message).toBe("took 2 s\nModel: claude-opus\nContext: 169,932 tokens · Cache hit: 93.6%")
+  // the closing push to the channels carries the same line, in the push's language
+  reset(() => clock, fakeTimers); calls = []
+  const both = { minMinutes: 0, channels: [ntfy], screen: { enabled: true, topic: "scr", server: SCR, heartbeatSeconds: 0 } }
+  await exchange("anthropic", aUser, aUsage(aFinal, USAGE2), { options: both, query: "hi" })
+  const push = calls.find((c) => JSON.parse(c.body).topic === "t-123")
+  expect(JSON.parse(push.body).message).toContain("Context: 169,932 tokens · Cache hit: 93.6%")
+  const m = message({ agent: "claude", model: "claude-opus", cwd: "/w/p", usage: { input: 10489, output: 915, cacheRead: 158272, cacheWrite: 256 } }, 5_000, true, "", options({ lang: "zh", screen: { contextWindow: 1_000_000 } }))
+  expect(m.body).toContain("上下文: 169,932 / 1,000,000 tokens (17%) · 缓存命中: 93.6%")
+  // a failed turn keeps the figures of its last successful reply
+  reset(() => clock, fakeTimers); calls = []
+  await exchange("anthropic", aUser, aUsage(aBash, USAGE1), { options: scrJson() })
+  clock += 60_000
+  await exchange("anthropic", aResult, null, { options: scrJson(), success: false })
+  await wait(60_000)
+  expect(payloads().at(-1)).toMatchObject({ kind: "failed", ok: false, contextTokens: 1050, cacheHitPercent: 90 })
+  // the other APIs' replies fill the same fields
+  reset(() => clock, fakeTimers); calls = []
+  const chatUser = { tools: [{}], messages: [{ role: "user", content: "hi" }] }
+  const chatFinal = { choices: [{ finish_reason: "stop", message: { content: "ok" } }], usage: { prompt_tokens: 1000, completion_tokens: 50, prompt_tokens_details: { cached_tokens: 800 } } }
+  await exchange("chat", chatUser, chatFinal, { options: scrJson(), cwd: "/work/chatproj" })
+  expect(payloads().at(-1)).toMatchObject({ kind: "done", contextTokens: 1050, inputTokens: 200, outputTokens: 50, cacheReadTokens: 800, cacheWriteTokens: 0, cacheHitPercent: 80 })
+})
+
 // ---- Claude Code's automatic session title (a side request without tools) ----
 const titleReply = (text) => ({ type: "message", role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text }] })
 // the claude 2.1.358 wording: <current_title> / <taken_title> around the same ask
@@ -1838,6 +1921,78 @@ test("status screen: the real 2.1.358 title request and its JSON reply", async (
   expect(payloads()).toHaveLength(count)
 })
 
+// Claude Code 2.1.358's second naming call: a kebab-case session name, no
+// tools, system "Generate a short kebab-case name (2-4 words)…", the
+// conversation in <conversation>…</conversation>, reply {"name":"…"}. Captured
+// from the TUI (fixtures/claude-2.1.358/session-name-01.json) right after a
+// plan-mode exit was approved; Claude Code writes the name over the session's
+// earlier title.
+const FX358 = "claude-2.1.358"
+const nameReq = fxIn(FX358, "session-name-01")
+test("captured 2.1.358: the kebab-case session-name call is a title ask, and its name reply is a title", () => {
+  expect(nameReq.body.tools).toEqual([])
+  expect(hasTools(nameReq.body, "anthropic")).toBe(false)
+  expect(titleAsk(nameReq.body, "anthropic")).toBe(true)
+  expect(ending(nameReq.reply, "anthropic")).toEqual({ done: true, text: '{"name":"simple-ok-reply"}' })
+  expect(cleanTitle(ending(nameReq.reply, "anthropic").text)).toBe("simple-ok-reply")
+  expect(cleanTitle('```json\n{"name":"fenced-name"}\n```')).toBe("fenced-name")
+  // the flagged update variant: <current_title> / <taken_title> around the same ask
+  const sysUpdate = "You are naming a coding session. When <current_title> is given, the session already has that name, and the test is recognition, not polish: if the session is recognisably about that title, keep it. When in doubt, keep it. Another open session is already called what <taken_title> says. Give this one a different title, so that the user can tell the two apart."
+  const upReq = (content) => ({ model: "m", tools: [], system: [{ type: "text", text: sysUpdate }], messages: [{ role: "user", content }] })
+  expect(titleAsk(upReq("<current_title>\nfix tests\n</current_title>"), "anthropic")).toBe(true)
+  expect(titleAsk(upReq("<taken_title>\nother session\n</taken_title>\n<conversation>\nfix tests\n</conversation>"), "anthropic")).toBe(true)
+  // the update wording without any title tag, session or conversation: not a naming call
+  expect(titleAsk(upReq("hello"), "anthropic")).toBe(false)
+  // a kebab ask without the conversation tag, or a conversation tag without the ask: not a title call
+  expect(titleAsk({ model: "m", tools: [], system: [{ type: "text", text: "Generate a short kebab-case name (2-4 words)." }], messages: [{ role: "user", content: "hello" }] }, "anthropic")).toBe(false)
+  expect(titleAsk({ model: "m", tools: [], system: "You are a helpful assistant.", messages: [{ role: "user", content: "<conversation>\nhi\n</conversation>" }] }, "anthropic")).toBe(false)
+  // tools present or another protocol: never the title ask
+  expect(titleAsk({ ...nameReq.body, tools }, "anthropic")).toBe(false)
+  expect(titleAsk(nameReq.body, "chat")).toBe(false)
+})
+
+test("status screen: the kebab-case session name renames the title and later events carry it", async () => {
+  const o = scrJson()
+  const base = { session: nameReq.session, cwd: "/work/ledger", options: o }
+  const cM = ctx("anthropic", { ...base, query: "Reply OK." })
+  onRequest(aUser, cM); onResponse(aFinal, cM); await settled()
+  // the initial title, from the first naming call
+  const cT0 = ctx("anthropic", base)
+  onRequest(title358Req("Reply OK."), cT0); onResponse(title358Reply("Echo hi and OK reply"), cT0); await settled()
+  let ev = payloads()
+  expect(ev.map((e) => e.kind)).toEqual(["start", "done", "title"])
+  expect(ev[2]).toMatchObject({ sessionTitle: "Echo hi and OK reply" })
+  // next turn; after the plan-mode exit Claude Code asks for the kebab-case name
+  clock += 5_000
+  const cM2 = ctx("anthropic", { ...base, query: "proceed" })
+  onRequest(aResult, cM2); await settled()
+  const cT = ctx("anthropic", base)
+  onRequest(nameReq.body, cT)
+  expect(cT.state.notify).toMatchObject({ title: { base: `s:${nameReq.session}` } })
+  expect(cT.state.notify.turn).toBeUndefined()
+  onResponse(nameReq.reply, cT)
+  await settled()
+  ev = payloads()
+  expect(ev.map((e) => e.kind)).toEqual(["start", "done", "title", "start", "title"])
+  expect(ev[3]).toMatchObject({ kind: "start", seq: 1, sessionTitle: "Echo hi and OK reply" })
+  expect(ev[3].turn).not.toBe(ev[0].turn)
+  expect(ev[4]).toMatchObject({
+    kind: "title", seq: 2, turn: ev[3].turn, session: nameReq.session, project: "ledger",
+    sessionTitle: "simple-ok-reply", previousTitle: "Echo hi and OK reply",
+    title: "🏷️ simple-ok-reply · ledger", text: "Session title: simple-ok-reply\nPrevious title: Echo hi and OK reply",
+  })
+  expect(ev[4].text).not.toContain("{")
+  // the turn goes on, and its next event carries the new name
+  onResponse(aBash, cM2); await settled()
+  ev = payloads()
+  expect(ev.map((e) => e.kind)).toEqual(["start", "done", "title", "start", "title", "tool"])
+  expect(ev[5]).toMatchObject({ kind: "tool", seq: 3, turn: ev[3].turn, sessionTitle: "simple-ok-reply" })
+  // asked for the same name again: nothing new is sent
+  const cT2 = ctx("anthropic", base)
+  onRequest(nameReq.body, cT2); onResponse(nameReq.reply, cT2); await settled()
+  expect(payloads()).toHaveLength(ev.length)
+})
+
 test("status screen: a title replying after its turn ended goes out under that turn, and the next turn shows it", async () => {
   const o = { ...scrJson(), lang: "zh" }
   const cM = ctx("anthropic", { session: "sess-end", cwd: "/work/ledger", options: o, query: "quick question" })
@@ -1967,6 +2122,10 @@ test("titles.mjs: cleanTitle reads every reply shape; the title book is bounded 
   expect(cleanTitle('```json\n{"title":"Fenced title"}\n```')).toBe("Fenced title")
   expect(cleanTitle('Here: {"title": "Wrapped"} done')).toBe("Wrapped")
   expect(cleanTitle('{"title":""}')).toBe("")
+  // the kebab-case session name reply of claude 2.1.358
+  expect(cleanTitle('{"name":"simple-ok-reply"}')).toBe("simple-ok-reply")
+  expect(cleanTitle('```json\n{"name":"notify-gateway-lcd-simulator"}\n```')).toBe("notify-gateway-lcd-simulator")
+  expect(cleanTitle('{"name":""}')).toBe("")
   expect(cleanTitle("  \n ")).toBe("")
   expect(cleanTitle("x".repeat(150))).toBe(`${"x".repeat(119)}…`)
 

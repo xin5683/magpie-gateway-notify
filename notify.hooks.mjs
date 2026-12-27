@@ -11,7 +11,7 @@
 // message to the channels and returns at once. Nothing here throws, and
 // nothing is awaited on the request's path: a broken channel must never
 // touch the request.
-import { hasTools, opensTurn, ending, firstWords, compacting, continued, background, subagent, progressSummary, recap, titleAsk, toolCalls, toolBrief } from "./turn.mjs"
+import { hasTools, opensTurn, ending, firstWords, compacting, continued, background, subagent, progressSummary, recap, titleAsk, toolCalls, toolBrief, usageOf } from "./turn.mjs"
 import { send, usable } from "./channels.mjs"
 import { cleanTitle, createTitleBook } from "./titles.mjs"
 
@@ -82,8 +82,9 @@ export const defaults = {
   // until enabled with a topic. heartbeatSeconds 0 turns the heartbeat off.
   // format "json": the message is the event as JSON (for programs); "text":
   // the human lines. showQuery off leaves the user's words out, and with
-  // them Claude Code's session title, which is generated from them
-  screen: { enabled: false, server: "", topic: "", token: "", heartbeatSeconds: 60, showQuery: true, showInputs: true, format: "json" },
+  // them Claude Code's session title, which is generated from them.
+  // contextWindow (tokens, 0 off) adds the context's share of it to events.
+  screen: { enabled: false, server: "", topic: "", token: "", heartbeatSeconds: 60, showQuery: true, showInputs: true, format: "json", contextWindow: 0 },
 }
 
 const words = {
@@ -91,6 +92,7 @@ const words = {
     done: "done", failed: "failed", took: "took", model: "Model", agent: "Agent", h: "h", min: "min", s: "s",
     via: "From", thinking: "thinking", running: "running", waiting: "waiting for background agents", background: "background agents", tool: "Tool",
     sessionTitle: "Session title", previousTitle: "Previous title",
+    context: "Context", cacheHit: "Cache hit", tokens: "tokens",
     signedOut: (p, a) => `${p} account ${a} signed out`,
     ending: (p, a, d) => `${p} account ${a}: sign-in ends in ${d} day${d === 1 ? "" : "s"}`,
     signInAgain: "Sign in again in magpie.",
@@ -99,6 +101,7 @@ const words = {
     done: "完成", failed: "失败", took: "用时", model: "模型", agent: "Agent", h: "小时", min: "分钟", s: "秒",
     via: "来源", thinking: "继续思考", running: "运行中", waiting: "等待后台代理", background: "后台代理", tool: "工具",
     sessionTitle: "会话标题", previousTitle: "原会话标题",
+    context: "上下文", cacheHit: "缓存命中", tokens: "tokens",
     signedOut: (p, a) => `${p} 账号 ${a} 已登出`,
     ending: (p, a, d) => `${p} 账号 ${a} 的登录将在 ${d} 天后失效`,
     signInAgain: "请在 magpie 中重新登录。",
@@ -131,6 +134,7 @@ export function options(raw) {
     showQuery: sc.showQuery !== false,
     showInputs: sc.showInputs !== false,
     format: sc.format === "text" ? "text" : "json",
+    contextWindow: Math.max(0, Math.min(10_000_000, Number(sc.contextWindow ?? defaults.screen.contextWindow) || 0)),
   }
   o.accounts = o.accounts !== false
   o.accountCooldownMinutes = Math.max(0, Number(o.accountCooldownMinutes ?? defaults.accountCooldownMinutes) || 0)
@@ -288,7 +292,7 @@ export function onRequest(body, ctx) {
       turn = {
         key, base, start: t, seen: t, agent, model: modelOf(ctx, body), cwd: ctx.cwd ?? "", via: viaOf(ctx), query: "",
         session: sessionOf(ctx), id: hash(`${key}|${t}`), seq: 0,
-        busy: 0, waiting: false, nested, failed: null, background: new Map(), compactedAt: 0, lastTool: null, heartbeat: null, paused: false,
+        busy: 0, waiting: false, nested, failed: null, background: new Map(), compactedAt: 0, lastTool: null, heartbeat: null, paused: false, usage: null,
       }
       turns.set(key, turn)
       if (!nested) { latest.set(base, key); opened = true }
@@ -354,6 +358,9 @@ export function onResponse(reply, ctx) {
     const protocol = ctx?.protocol
     const failed = ctx?.success === false
     const end = failed ? { done: true, text: "" } : ending(reply, protocol)
+    // the reply's token counts: the context and cache figures later events carry
+    const usage = failed ? null : usageOf(reply, protocol)
+    if (usage) turn.usage = usage
     if (!end.done) {
       turn.waiting = true
       if (screen && !turn.nested && !failed) {
@@ -462,6 +469,42 @@ function closeTurn(key, snap, t, ok, text, o, screen) {
 // default) so a program can read the topic, or the human lines ("text").
 // ntfy keeps nothing beyond its own envelope (unknown JSON fields are
 // dropped), so the JSON is the message itself.
+//
+// Context and cache, from the turn's latest model reply (usageOf):
+//   contextTokens     prompt + cache reads + cache writes + output: what the
+//                     conversation occupies after this reply
+//   inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens   the reply's
+//                     own counts (input is the uncached prompt)
+//   cacheHitPercent   cacheRead / (input + cacheRead + cacheWrite) × 100
+//   contextWindow, contextPercent   only with screen.contextWindow set:
+//                     contextTokens / window × 100
+function usageFields(u, window) {
+  if (!u) return {}
+  const prompt = u.input + u.cacheRead + u.cacheWrite
+  const contextTokens = prompt + u.output
+  const pct = (a, b) => b > 0 ? Math.round((a / b) * 1000) / 10 : 0
+  return {
+    contextTokens, inputTokens: u.input, outputTokens: u.output,
+    cacheReadTokens: u.cacheRead, cacheWriteTokens: u.cacheWrite,
+    cacheHitPercent: pct(u.cacheRead, prompt),
+    ...(window > 0 ? { contextWindow: window, contextPercent: pct(contextTokens, window) } : {}),
+  }
+}
+
+const withCommas = (n) => String(Math.max(0, Math.round(n))).replace(/\B(?=(\d{3})+(?!\d))/g, ",")
+
+// the same numbers as one line of the human text
+function usageLine(u, window, w) {
+  if (!u) return ""
+  const prompt = u.input + u.cacheRead + u.cacheWrite
+  const context = prompt + u.output
+  const pct = (a, b) => b > 0 ? Math.round((a / b) * 1000) / 10 : 0
+  const used = window > 0
+    ? `${withCommas(context)} / ${withCommas(window)} ${w.tokens} (${pct(context, window)}%)`
+    : `${withCommas(context)} ${w.tokens}`
+  return `${w.context}: ${used} · ${w.cacheHit}: ${pct(u.cacheRead, prompt)}%`
+}
+
 function sendScreen(o, ch, turn, kind, title, body, fields, priority, tags) {
   turn.seq = (turn.seq ?? 0) + 1
   // once Claude Code has named the session, every event of it says so
@@ -471,6 +514,7 @@ function sendScreen(o, ch, turn, kind, title, body, fields, priority, tags) {
     agent: turn.agent, agentName: agentLabel(turn.agent), model: turn.model,
     project: projectOf(turn), cwd: turn.cwd ?? "", via: turn.via ?? [], session: turn.session ?? "",
     ...(known ? { sessionTitle: known } : {}),
+    ...usageFields(turn.usage, o.screen.contextWindow),
     ...fields,
   }
   const ok = kind !== "failed"
@@ -490,6 +534,8 @@ function screenStart(o, ch, turn, restarted) {
   if (turn.via?.length) lines.push(`${w.via}: ${turn.via.join(" → ")}`)
   const st = titleBook.title(turn.base)
   if (st) lines.push(`${w.sessionTitle}: ${st}`)
+  const ul = usageLine(turn.usage, o.screen.contextWindow, w)
+  if (ul) lines.push(ul)
   const q = o.screen.showQuery ? oneLine(turn.query, 400) : ""
   if (q) { if (lines.length) lines.push(""); lines.push(q) }
   sendScreen(o, ch, turn, "start", `▶ ${agentLabel(turn.agent)}${project ? ` · ${project}` : ""}`, lines.join("\n"), {
@@ -528,6 +574,8 @@ function screenHeartbeat(o, ch, turn, t) {
   const tool = turn.lastTool ? turn.lastTool.names.join(" + ") : ""
   const lines = [state === "tool" ? `${w.tool}: ${tool}` : state === "waiting" ? w.waiting : w.thinking]
   if (turn.model) lines.push(`${w.model}: ${turn.model}`)
+  const ul = usageLine(turn.usage, o.screen.contextWindow, w)
+  if (ul) lines.push(ul)
   const q = o.screen.showQuery ? oneLine(turn.query, 200) : ""
   if (q) lines.push("", q)
   sendScreen(o, ch, turn, "heartbeat", titled(`⏱ ${w.running} · ${duration(elapsed, w)}`, turn), lines.join("\n"), {
@@ -649,6 +697,8 @@ export function message(turn, ms, ok, text, o) {
   if (turn.model) fields.push({ label: w.model, value: turn.model })
   const lines = [`${w.took} ${duration(ms, w)}`]
   if (turn.model) lines.push(`${w.model}: ${turn.model}`)
+  const ul = usageLine(turn.usage, o.screen.contextWindow, w)
+  if (ul) lines.push(ul)
   let excerpt = ""
   if (o.includeText && text && o.maxTextLength) {
     const flat = text.replace(/\s+/g, " ").trim()
