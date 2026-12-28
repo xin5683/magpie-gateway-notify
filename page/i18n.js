@@ -15,6 +15,7 @@
     "Only turns longer than (minutes)": { zh: "只推送超过（分钟）的任务", "zh-TW": "只推播超過（分鐘）的任務", ja: "この時間（分）を超えたターンのみ", de: "Nur Durchläufe länger als (Minuten)" },
     "One push per conversation every (seconds)": { zh: "同一会话推送间隔（秒）", "zh-TW": "同一對話推播間隔（秒）", ja: "同じ会話への送信間隔（秒）", de: "Eine Meldung je Unterhaltung alle (Sekunden)" },
     "Turns that end in an error": { zh: "出错结束的任务", "zh-TW": "出錯結束的任務", ja: "エラーで終わったターン", de: "Durchläufe, die mit Fehler enden" },
+    "Turns stopped by the user (Esc in Claude Code)": { zh: "被用户中断的任务（Claude Code 里按 Esc）", "zh-TW": "被使用者中斷的任務（Claude Code 裡按 Esc）", ja: "ユーザーが中断したターン（Claude Code で Esc）", de: "Vom Benutzer gestoppte Durchläufe (Esc in Claude Code)" },
     "Account needs signing in again": { zh: "账号需要重新登录", "zh-TW": "帳號需要重新登入", ja: "アカウントの再サインインが必要", de: "Konto muss neu angemeldet werden" },
     "Include the start of the reply": { zh: "附上回复开头", "zh-TW": "附上回覆開頭", ja: "返信の冒頭を含める", de: "Anfang der Antwort anhängen" },
     "Also gateway-key and remote requests": { zh: "也包括网关密钥和远程设备的请求", "zh-TW": "也包括閘道金鑰和遠端裝置的請求", ja: "ゲートウェイキーとリモートのリクエストも対象", de: "Auch Gateway-Key- und Remote-Anfragen" },

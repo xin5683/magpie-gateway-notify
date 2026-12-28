@@ -7,7 +7,7 @@
   var t = window.NotifyI18n.t
   var root = document.getElementById("root")
 
-  var DEFAULTS = { enabled: true, channels: [], minMinutes: 3, cooldownSeconds: 30, errors: true, agents: [], allOrigins: false, includeText: false, accounts: true, lang: "en" }
+  var DEFAULTS = { enabled: true, channels: [], minMinutes: 3, cooldownSeconds: 30, errors: true, interrupts: true, agents: [], allOrigins: false, includeText: false, accounts: true, lang: "en" }
   // the status screen's options, nested under "screen"
   var SCREEN = { enabled: false, server: "", topic: "", token: "", heartbeatSeconds: 60, showQuery: true, showInputs: true, format: "json", contextWindow: 0 }
   var FORMATS = [["json", "JSON (structured)"], ["text", "Text (readable everywhere)"]]
@@ -218,6 +218,7 @@
     box.appendChild(numberRow("Only turns longer than (minutes)", "minMinutes"))
     box.appendChild(numberRow("One push per conversation every (seconds)", "cooldownSeconds"))
     box.appendChild(switchRow("Turns that end in an error", "errors"))
+    box.appendChild(switchRow("Turns stopped by the user (Esc in Claude Code)", "interrupts"))
     box.appendChild(switchRow("Account needs signing in again", "accounts"))
     box.appendChild(switchRow("Include the start of the reply", "includeText"))
     box.appendChild(switchRow("Also gateway-key and remote requests", "allOrigins"))

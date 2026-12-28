@@ -12,6 +12,7 @@
 // nothing is awaited on the request's path: a broken channel must never
 // touch the request.
 import { hasTools, opensTurn, ending, firstWords, compacting, continued, background, subagent, progressSummary, recap, titleAsk, toolCalls, toolBrief, usageOf } from "./turn.mjs"
+import { createWatcher, interruptNote } from "./interrupts.mjs"
 import { send, usable } from "./channels.mjs"
 import { cleanTitle, createTitleBook } from "./titles.mjs"
 
@@ -69,6 +70,11 @@ export const defaults = {
   minMinutes: 3,
   cooldownSeconds: 30,
   errors: true,
+  // the user stopped the turn (Esc in Claude Code): the turn closes as
+  // interrupted (push + screen terminal event) instead of waiting for a
+  // failure hold or staying open. Claude Code only; needs the session's
+  // transcript readable (or the next request carrying the interrupt note).
+  interrupts: true,
   failureHoldSeconds: 60,
   agents: [],
   allOrigins: false,
@@ -89,7 +95,7 @@ export const defaults = {
 
 const words = {
   en: {
-    done: "done", failed: "failed", took: "took", model: "Model", agent: "Agent", h: "h", min: "min", s: "s",
+    done: "done", failed: "failed", interrupted: "interrupted", took: "took", model: "Model", agent: "Agent", h: "h", min: "min", s: "s",
     via: "From", thinking: "thinking", running: "running", waiting: "waiting for background agents", background: "background agents", tool: "Tool",
     sessionTitle: "Session title", previousTitle: "Previous title",
     context: "Context", cacheHit: "Cache hit", tokens: "tokens",
@@ -98,7 +104,7 @@ const words = {
     signInAgain: "Sign in again in magpie.",
   },
   zh: {
-    done: "完成", failed: "失败", took: "用时", model: "模型", agent: "Agent", h: "小时", min: "分钟", s: "秒",
+    done: "完成", failed: "失败", interrupted: "已中断", took: "用时", model: "模型", agent: "Agent", h: "小时", min: "分钟", s: "秒",
     via: "来源", thinking: "继续思考", running: "运行中", waiting: "等待后台代理", background: "后台代理", tool: "工具",
     sessionTitle: "会话标题", previousTitle: "原会话标题",
     context: "上下文", cacheHit: "缓存命中", tokens: "tokens",
@@ -122,6 +128,7 @@ export function options(raw) {
   o.failureHoldSeconds = Math.max(0, Math.min(600, Number(o.failureHoldSeconds ?? defaults.failureHoldSeconds) || 0))
   o.maxTextLength = Math.max(0, Math.min(2000, Number(o.maxTextLength) || 0))
   o.enabled = o.enabled !== false
+  o.interrupts = o.interrupts !== false
   // the page's switch: off sends nothing, whatever the channels
   if (!o.enabled) o.channels = []
   const sc = o.screen && typeof o.screen === "object" ? o.screen : {}
@@ -196,7 +203,8 @@ function forget(key) {
   const t = turns.get(key)
   if (t?.failed) cancel(t.failed.timer)
   if (t?.heartbeat) cancel(t.heartbeat)
-  if (t) { t.heartbeat = null; t.failed = null }
+  if (t?.watch) t.watch.stop()
+  if (t) { t.heartbeat = null; t.failed = null; t.watch = null }
   turns.delete(key)
 }
 
@@ -260,6 +268,17 @@ export function onRequest(body, ctx) {
     if (recap(body, protocol)) return undefined
     if (!hasTools(body, protocol)) return undefined
     let turn = turns.get(key)
+    // the first request after an Esc carries Claude Code's interrupt note: a
+    // turn still open here was cut short by the user, whether the watcher
+    // couldn't read the transcript or the note arrived with the next request
+    if (turn && !turn.nested && o.interrupts) {
+      const cut = interruptNote(body, protocol)
+      if (cut) {
+        forget(key)
+        closeInterruptedTurn(key, { ...turn }, t, cut, o, screen)
+        turn = undefined
+      }
+    }
     const resumed = !turn && continued(body, protocol)
     if (resumed) {
       const old = compacted(base, t)
@@ -292,12 +311,19 @@ export function onRequest(body, ctx) {
       turn = {
         key, base, start: t, seen: t, agent, model: modelOf(ctx, body), cwd: ctx.cwd ?? "", via: viaOf(ctx), query: "",
         session: sessionOf(ctx), id: hash(`${key}|${t}`), seq: 0,
-        busy: 0, waiting: false, nested, failed: null, background: new Map(), compactedAt: 0, lastTool: null, heartbeat: null, paused: false, usage: null,
+        busy: 0, waiting: false, nested, failed: null, background: new Map(), compactedAt: 0, lastTool: null, heartbeat: null, paused: false, usage: null, watch: null,
       }
       turns.set(key, turn)
       if (!nested) { latest.set(base, key); opened = true }
       prune(t)
     }
+    // a turn opened by a request that lacked the work folder (some adapters
+    // leave it out of the first call) takes the project name from later ones
+    if (turn && !turn.nested && !turn.cwd && typeof ctx.cwd === "string" && ctx.cwd) turn.cwd = ctx.cwd
+    if (turn && !turn.nested && !turn.session && typeof ctx.session === "string" && ctx.session) turn.session = ctx.session
+    // Esc has no gateway event of its own: watch Claude Code's transcript
+    // while the turn is open for the interrupt entry it writes on Esc
+    if (turn && !turn.nested) watchTurn(o, screen, turn)
     const bg = background(body, protocol)
     if (restarted || bg.launched.length || bg.stopped.length || bg.interim.length) turn.paused = false
     for (const id of bg.launched) {
@@ -460,6 +486,57 @@ function closeTurn(key, snap, t, ok, text, o, screen) {
   titleBook.rememberEnded(snap, now())
 }
 
+// a turn the user stopped (Esc in Claude Code): its own push (same
+// minMinutes/cooldown gates as done and failed) and a screen terminal event,
+// kind "failed" with interrupted: true so readers that only know the eight
+// kinds still see the turn close (screen.mjs, notify_gw, the LCD client)
+function closeInterruptedTurn(key, snap, t, by, o, screen) {
+  const ms = Math.max(0, t - snap.start)
+  if (o.channels.length && ms >= o.minMinutes * 60_000 && now() - (sentAt.get(key) ?? -Infinity) >= o.cooldownSeconds * 1000) {
+    sentAt.set(key, now())
+    dispatch(o.channels, interruptedMessage(snap, ms, o, by))
+  }
+  if (screen) {
+    const m = interruptedMessage(snap, ms, o, by)
+    sendScreen(o, screen, snap, "failed", m.title, m.body, {
+      ok: false, interrupted: true, by, elapsedMs: ms, seconds: Math.round(ms / 1000),
+    }, 3, ["warning"])
+  }
+  titleBook.rememberEnded(snap, now())
+}
+
+// watch the session's transcript for Claude Code's interrupt entry while the
+// turn is open; only a top-level Claude Code turn with a session id
+function watchTurn(o, screen, turn) {
+  if (!o.interrupts || turn.watch || turn.nested || turn.agent !== "claude" || !turn.session) return
+  turn.watch = createWatcher({
+    session: turn.session, later, cancel,
+    onInterrupt: (by) => {
+      const t = now()
+      if (turns.get(turn.key) !== turn) return
+      forget(turn.key)
+      closeInterruptedTurn(turn.key, { ...turn }, t, by, o, screen)
+    },
+  })
+}
+
+export function interruptedMessage(turn, ms, o, by = "reply") {
+  const w = words[o.lang]
+  const agent = agentLabel(turn.agent)
+  const project = projectOf(turn)
+  const title = `⏹ ${agent} ${w.interrupted}${project ? ` · ${project}` : ""}`
+  const fields = [{ label: w.agent, value: agent }, { label: w.took, value: duration(ms, w) }]
+  if (turn.model) fields.push({ label: w.model, value: turn.model })
+  const lines = [`${w.took} ${duration(ms, w)}`]
+  if (turn.model) lines.push(`${w.model}: ${turn.model}`)
+  const ul = usageLine(turn.usage, o.screen.contextWindow, w)
+  if (ul) lines.push(ul)
+  return {
+    title, body: lines.join("\n"), ok: false, tag: "warning", fields, excerpt: "", lang: o.lang,
+    event: { kind: "interrupted", by, agent: turn.agent, model: turn.model, project, seconds: Math.round(ms / 1000) },
+  }
+}
+
 // ---- the status screen: every step of a running turn, on one ntfy topic.
 // Not gated by minMinutes or the cooldown (those are for the push that closes
 // a turn); a failure still waits out failureHoldSeconds, since agents retry.
@@ -614,13 +691,31 @@ function onTitleRequest(body, ctx, o, base, agent) {
 
 // the turn a title reply goes out under: the session's live top-level turn,
 // else the last turn of it that ended, else none (the title waits for the
-// next start). Without a session id it joins the one recent top-level turn of
-// its agent that is mid-request.
+// next start). When the base does not match a turn (a title request and its
+// turn can disagree on whether the session id or the work folder was present)
+// the session id identifies the turn; a title request with only its agent and
+// work folder joins the one recent top-level turn of that agent. Without a
+// session id it joins the one recent top-level turn of its agent that is
+// mid-request.
 function titleTurn(info, t) {
   if (info.base) {
     let live = null
     for (const v of turns.values()) if (!v.nested && v.base === info.base && (!live || v.seen > live.seen)) live = v
-    return { base: info.base, turn: live ?? titleBook.endedTurn(info.base) }
+    const byBase = live ?? titleBook.endedTurn(info.base)
+    if (byBase) return { base: info.base, turn: byBase }
+    if (info.session) {
+      let liveS = null
+      for (const v of turns.values()) if (!v.nested && v.session === info.session && (!liveS || v.seen > liveS.seen)) liveS = v
+      const ended = liveS ?? titleBook.endedBySession(info.session)
+      if (ended) return { base: ended.base, turn: ended }
+      // the turn may have been opened without a session id: adopt the one
+      // recent session-less top-level turn of the same agent
+      const anon = [...turns.values()].filter((v) => !v.nested && !v.session && v.agent === info.agent && sameList(v.via, info.via) && t - v.seen < ACTIVE)
+      if (anon.length === 1) return { base: anon[0].base, turn: anon[0] }
+      return { base: info.base }
+    }
+    const own = [...turns.values()].filter((v) => !v.nested && v.agent === info.agent && sameList(v.via, info.via) && t - v.seen < ACTIVE)
+    return own.length === 1 ? { base: own[0].base, turn: own[0] } : { base: info.base }
   }
   const busy = [...turns.values()].filter((v) => !v.nested && v.agent === info.agent && sameList(v.via, info.via) && t - v.seen < ACTIVE && v.busy > 0)
   return busy.length === 1 ? { base: busy[0].base, turn: busy[0] } : { base: "" }

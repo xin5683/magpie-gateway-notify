@@ -87,6 +87,16 @@ export function createTitleBook({ limit = 500, stale = 24 * 3600 * 1000 } = {}) 
       if (snap?.base && !snap.nested) keep(ended, snap.base, { turn: snap, at })
     },
     endedTurn: (base) => ended.get(base)?.turn,
+    // the newest ended turn of a session under any base (a request that
+    // carried the session id after the turn had been keyed by agent+folder)
+    endedBySession(session) {
+      if (!session) return undefined
+      let best
+      for (const { turn } of ended.values()) {
+        if (turn?.session === session && (!best || (turn.seen ?? 0) > (best.seen ?? 0))) best = turn
+      }
+      return best
+    },
     // drop entries untouched for `stale` ms
     prune(t) {
       for (const m of [titles, pending, ended]) for (const [k, v] of m) if (t - v.at > stale) m.delete(k)
