@@ -708,6 +708,7 @@ test("a progress-summary request is a side call: it neither opens nor closes a t
     expect(progressSummary(cc(n).body, "anthropic")).toBe(false)
   // the words quoted by the user are no summary request
   expect(progressSummary({ messages: [{ role: "user", content: "why does it say Describe your most recent action in 3-5 words?" }] }, "anthropic")).toBe(false)
+  expect(progressSummary({ messages: [{ role: "user", content: '<acp tokens="1" type="text">m1</acp>\nDescribe your most recent action in 3-5 words' }] }, "anthropic")).toBe(true)
   expect(progressSummary(cc("agent-progress-04").body, "responses")).toBe(false)
   const P = (i) => `agent-progress-0${i}`
   // a foreground Agent: the main conversation waits on the call, quiet, while
@@ -740,16 +741,21 @@ const recapReply = { type: "message", role: "assistant", stop_reason: "end_turn"
 
 test("Claude Code's session recap is a side call: it neither opens nor closes a turn", async () => {
   expect(recap(recapBody, "anthropic")).toBe(true)
+  // a front end's tag ahead of the prompt (ACP) doesn't stop it being a recap
+  const wrappedRecap = { ...recapBody, messages: [...recapBody.messages.slice(0, -1), { role: "user", content: '<acp tokens="64" type="text" time="2026-12-29 09:19:26">m00744</acp>\n' + recapBody.messages.at(-1).content }] }
+  expect(recap(wrappedRecap, "anthropic")).toBe(true)
   // it offers tools and looks like a user turn otherwise: that is why it needs the check
   expect(hasTools(recapBody, "anthropic")).toBe(true)
   expect(opensTurn(recapBody, "anthropic")).toBe(true)
   expect(recap(aUser, "anthropic")).toBe(false)
   // the same words quoted by the user are not a recap request
   expect(recap({ messages: [{ role: "user", content: "why did you send 'The user stepped away and is coming back. Recap in under 40 words'?" }] }, "anthropic")).toBe(false)
+  expect(recap({ messages: [{ role: "user", content: '<acp tokens="1" type="text">m1</acp>\nwhy did you send \'The user stepped away and is coming back. Recap in under 40 words\'?' }] }, "anthropic")).toBe(false)
   expect(recap(recapBody, "chat")).toBe(false)
   // with minMinutes 0 the recap would push a "done" of its own seconds after the real turn
   await exchange("anthropic", aUser, aFinal, { options: { minMinutes: 0 } })
   await exchange("anthropic", recapBody, recapReply, { options: { minMinutes: 0 } })
+  await exchange("anthropic", wrappedRecap, recapReply, { options: { minMinutes: 0 } })
   expect(calls).toHaveLength(1)
 })
 

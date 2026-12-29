@@ -210,8 +210,15 @@ export function progressSummary(body, protocol) {
   const last = lastUser(body)
   if (!isObj(last) || last.role !== "user") return false
   const t = texts(last.content)
-  return t.length > 0 && t.at(-1).trimStart().startsWith(PROGRESS)
+  return t.length > 0 && afterLeadTags(t.at(-1)).startsWith(PROGRESS)
 }
+
+// A front end in front of the gateway (the ACP bridge) can put a tag of its
+// own ahead of the user text, e.g. <acp ...>m001</acp>\n. Claude Code's side
+// calls keep their wording right after it; below they are matched on the
+// text after any such leading tag. A tag-less message is left untouched.
+const LEAD_TAG = /^(?:\s*<acp\b[^>]*>[\s\S]*?<\/acp>)+/
+const afterLeadTags = (t) => t.trimStart().replace(LEAD_TAG, "").trimStart()
 
 // Claude Code's session recap (shown when you come back after being away,
 // and the /recap command): it forks the conversation, tools and all, with
@@ -228,7 +235,7 @@ export function recap(body, protocol) {
   const last = lastUser(body)
   if (!isObj(last) || last.role !== "user") return false
   const t = texts(last.content)
-  return t.length > 0 && t.at(-1).trimStart().startsWith(RECAP)
+  return t.length > 0 && afterLeadTags(t.at(-1)).startsWith(RECAP)
 }
 
 // Claude Code's session title. It names a conversation when the first
