@@ -29,6 +29,9 @@ function send(res, code, body) {
     "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store",
     "x-content-type-options": "nosniff",
+    // The page is served through magpie in a sandboxed frame, so its origin
+    // is opaque and every fetch (even a relative one) is a CORS request.
+    "access-control-allow-origin": "*",
   })
   res.end(text)
 }
@@ -51,6 +54,16 @@ export function createLogServer() {
     try {
       const url = new URL(req.url || "/", "http://127.0.0.1")
       const path = url.pathname
+      if (req.method === "OPTIONS") {
+        res.writeHead(204, {
+          "access-control-allow-origin": "*",
+          "access-control-allow-methods": "GET, POST, OPTIONS",
+          "access-control-allow-headers": "content-type",
+          "access-control-max-age": "600",
+        })
+        res.end()
+        return
+      }
       if (path === "/api/logs" && req.method === "GET") {
         const s = stats()
         return send(res, 200, { ok: true, seq: s.seq, stats: s, entries: entriesSince(url.searchParams.get("since") || 0) })
@@ -66,6 +79,7 @@ export function createLogServer() {
           "content-type": file[1],
           "cache-control": "no-store",
           "x-content-type-options": "nosniff",
+          "access-control-allow-origin": "*",
           "content-security-policy": policy(req),
         })
         res.end(req.method === "HEAD" ? undefined : body)

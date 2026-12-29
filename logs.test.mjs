@@ -42,8 +42,9 @@ test("the page service serves the page, bridge, log API and clear", async () => 
   const port = server.address().port
   try {
     log("info", "test", "hello")
-    const r = await fetch(`http://127.0.0.1:${port}/api/logs?since=0`)
+    const r = await fetch(`http://127.0.0.1:${port}/api/logs?since=0`, { headers: { Origin: "null" } })
     expect(r.status).toBe(200)
+    expect(r.headers.get("access-control-allow-origin")).toBe("*")
     const data = await r.json()
     expect(data.ok).toBe(true)
     expect(data.entries.map((e) => e.message)).toContain("hello")
@@ -53,6 +54,7 @@ test("the page service serves the page, bridge, log API and clear", async () => 
     expect(html.status).toBe(200)
     expect(html.headers.get("content-security-policy")).toContain("frame-ancestors * wails:")
     expect(html.headers.get("content-security-policy")).toContain("connect-src 'self' http: https:")
+    expect(html.headers.get("access-control-allow-origin")).toBe("*")
     expect(await html.text()).toContain("_magpie/bridge.js")
 
     const bridge = await fetch(`http://127.0.0.1:${port}/_magpie/bridge.js`)
