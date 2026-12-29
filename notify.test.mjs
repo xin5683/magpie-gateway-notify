@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test"
 import { createHmac } from "node:crypto"
 import { readFileSync, readdirSync } from "node:fs"
-import { onRequest, onResponse, onSignIn, signInMessage, reset, settled, options, duration, message } from "./notify.hooks.mjs"
+import { onRequest, onResponse, onSignIn, signInMessage, interruptedMessage, reset, settled, options, duration, message } from "./notify.hooks.mjs"
 import { opensTurn, ending, hasTools, firstWords, compacting, continued, notificationOnly, background, subagent, progressSummary, recap, titleAsk, toolCalls, toolBrief, usageOf } from "./turn.mjs"
 import { send, usable } from "./channels.mjs"
 import { cleanTitle, createTitleBook } from "./titles.mjs"
@@ -334,6 +334,10 @@ test("captured notification that carries another reminder (the agent ran Bash) s
   expect(n.messages.at(-1).content).toHaveLength(2) // <tools-used-before-summary>, then the notification
   expect(notificationOnly(n, "anthropic")).toBe(true)
   expect(opensTurn(n, "anthropic")).toBe(false)
+  const acp = '<acp tokens="12" type="text">m00001</acp>\n'
+  const tagged = { ...n, messages: [...n.messages.slice(0, -1), { role: "user", content: n.messages.at(-1).content.map((p) => ({ ...p, text: `${acp}${p.text}` })) }] }
+  expect(notificationOnly(tagged, "anthropic")).toBe(true)
+  expect(opensTurn(tagged, "anthropic")).toBe(false)
   // a reminder alone, or a reminder beside words the user typed, is not a notification
   const typed = { ...n, messages: [...n.messages.slice(0, -1), { role: "user", content: [n.messages.at(-1).content[0], { type: "text", text: "and also fix the docs" }] }] }
   expect(notificationOnly(typed, "anthropic")).toBe(false)
@@ -1080,6 +1084,13 @@ test("a Feishu card: the header names the task, fields become tiles, the reply s
   expect(c.header.template).toBe("orange")
   expect(c.header.icon).toEqual({ tag: "standard_icon", token: "warning_outlined", color: "orange" })
   expect(c.body.elements[0].text).toEqual({ tag: "plain_text", content: "Sign in again in magpie." })
+
+  const interrupted = interruptedMessage({ agent: "claude", model: "claude-opus", cwd: "/w/magpie-plugins" }, 8_000, options({ lang: "zh" }), "tool")
+  await send({ type: "feishu", webhook: "https://x" }, interrupted)
+  c = JSON.parse(calls.at(-1).body).card
+  expect(c.header.template).toBe("orange")
+  expect(c.header.icon).toEqual({ tag: "standard_icon", token: "warning_outlined", color: "orange" })
+  expect(c.body.elements[0].columns[1].elements[1].text.content).toBe("8 秒")
 })
 
 test("a channel missing what it needs is dropped from the options", () => {

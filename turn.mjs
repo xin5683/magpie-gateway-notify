@@ -19,7 +19,7 @@ const codexMeta = (body) => isObj(body?.client_metadata) ? body.client_metadata 
 // conversation in a folder, a subagent's too.
 const CODEX_CONTEXT = ["<environment_context>", "<user_instructions>", "# AGENTS.md instructions", "<INSTRUCTIONS>", "<subagent_notification>",
   "<turn_aborted>", "<user_shell_command>", "<skill>", "<model_switch>", "<personality_spec>", "<collaboration_mode>", "<apps_instructions>"]
-const codexContext = (c) => { const t = texts(c); return t.length > 0 && t.every((x) => CODEX_CONTEXT.some((p) => x.trimStart().startsWith(p))) }
+const codexContext = (c) => { const t = texts(c); return t.length > 0 && t.every((x) => CODEX_CONTEXT.some((p) => afterLeadTags(x).startsWith(p))) }
 
 // tools: the request offers the model tools. Side calls an agent makes on
 // its own (a title, a topic, a quota probe) usually offer none, and must
@@ -217,8 +217,8 @@ export function progressSummary(body, protocol) {
 // own ahead of the user text, e.g. <acp ...>m001</acp>\n. Claude Code's side
 // calls keep their wording right after it; below they are matched on the
 // text after any such leading tag. A tag-less message is left untouched.
-const LEAD_TAG = /^(?:\s*<acp\b[^>]*>[\s\S]*?<\/acp>)+/
-const afterLeadTags = (t) => t.trimStart().replace(LEAD_TAG, "").trimStart()
+export const LEAD_TAG = /^(?:\s*<acp\b[^>]*>[\s\S]*?<\/acp>)+/
+export const afterLeadTags = (t) => t.trimStart().replace(LEAD_TAG, "").trimStart()
 
 // Claude Code's session recap (shown when you come back after being away,
 // and the /recap command): it forks the conversation, tools and all, with
@@ -334,13 +334,13 @@ const INTERIM = [
 // <system-reminder> blocks may ride along (a captured one carries
 // <tools-used-before-summary> as a text part of its own).
 const REMINDER_ONLY = /^\s*(?:<system-reminder>[\s\S]*?<\/system-reminder>\s*)+$/
-const isNotification = (x) => x.includes(NOTIFICATION) || x.trimStart().startsWith("<task-notification>")
+const isNotification = (x) => { const t = afterLeadTags(x); return t.includes(NOTIFICATION) || t.startsWith("<task-notification>") }
 export function notificationOnly(body, protocol) {
   if (protocol !== "anthropic") return false
   const last = lastUser(body)
   if (!isObj(last) || last.role !== "user") return false
   const t = texts(last.content)
-  return t.some(isNotification) && !resultTexts(last.content).length && t.every((x) => isNotification(x) || REMINDER_ONLY.test(x))
+  return t.some(isNotification) && !resultTexts(last.content).length && t.every((x) => isNotification(x) || REMINDER_ONLY.test(afterLeadTags(x)))
 }
 
 // background: the background agents the newest user message launched (the

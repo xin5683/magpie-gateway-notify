@@ -84,6 +84,27 @@ test("interrupt notes: Claude Code's own wording in a request body", () => {
   expect(interruptNote(toolBody, "responses")).toBe("")
   const quoted = { messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "[Request interrupted by user]" }] }] }
   expect(interruptNote(quoted, "anthropic")).toBe("")
+  // a front end tag ahead of the note (the ACP bridge) must not hide it
+  const acp = '<acp tokens="12" type="text">m00001</acp>\n'
+  expect(noteKind(`${acp}[Request interrupted by user]`)).toBe("reply")
+  expect(noteKind(`${acp}[Request interrupted by user for tool use]`)).toBe("tool")
+  expect(interruptNote({ messages: [{ role: "user", content: [{ type: "text", text: `${acp}[Request interrupted by user for tool use]` }, { type: "text", text: "next" }] }] }, "anthropic")).toBe("tool")
+})
+
+test("an ACP-tagged interrupt note still closes the old turn", async () => {
+  const opts = screenOpts()
+  await exchange("anthropic", aUser, aToolUse, { session: "sess-1", options: opts })
+  minutes(4)
+  const tagged = { ...afterToolEsc, messages: afterToolEsc.messages.slice(0, -1).concat({ role: "user", content: [
+    { type: "tool_result", tool_use_id: "t1", content: "interrupted" },
+    { type: "text", text: '<acp tokens="12" type="text">m00001</acp>\n[Request interrupted by user for tool use]' },
+    { type: "text", text: "do something else" },
+  ] }) }
+  await exchange("anthropic", tagged, aFinal, { session: "sess-1", options: opts })
+  const p = pushes()
+  expect(p).toHaveLength(1)
+  expect(p[0].title).toBe("⏹ Claude Code interrupted · magpie-plugins")
+  expect(screens().find((e) => e.kind === "failed")).toMatchObject({ interrupted: true, by: "tool" })
 })
 
 test("Esc during a tool run: the next request closes the old turn as ⏹ interrupted and opens a fresh one", async () => {

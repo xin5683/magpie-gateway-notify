@@ -2,11 +2,12 @@
 // 2.0: the robot's webhook takes it at the top level of the body,
 // { msg_type: "interactive", card }. The header names the task — the
 // project folder — and its color and icon carry the push's state: green
-// done, red failed, orange for a sign-in. The body has the agent, the
-// duration and the model as tiles, plus the start of the reply. Everything
-// is plain_text, so a reply can't inject card markdown, and the whole card
-// stays far below the robot's 20 KB limit: the reply is cut to
-// maxTextLength (2000 at most) before it gets here.
+// done, red failed, orange interrupted or a sign-in warning. The body has
+// the agent, the duration and the model as tiles, plus the start of the
+// reply in a foldable panel. Everything is plain_text, so a reply can't
+// inject card markdown, and the whole card stays far below the robot's
+// 20 KB limit: the reply is cut to maxTextLength (2000 at most) before it
+// gets here.
 
 // state -> header color and icon (tokens from the official icon library)
 const STATUS = {
@@ -15,13 +16,13 @@ const STATUS = {
   warning: { template: "orange", token: "warning_outlined" },
 }
 
-// the title starts with the emoji the other channels show (✅ / ❌ / ⚠️);
+// the title starts with the emoji the other channels show (✅ / ❌ / ⚠️ / ⏹);
 // the header icon says the same, so it's left out here
 const plain = (s) => String(s ?? "").replace(/^[^\p{L}\p{N}]+/u, "")
 
 function status(m) {
   const kind = m?.event?.kind
-  if (kind === "signed-out" || kind === "ending" || m?.tag === "warning") return "warning"
+  if (kind === "interrupted" || kind === "signed-out" || kind === "ending" || m?.tag === "warning") return "warning"
   return kind === "failed" || (kind == null && !m?.ok) ? "failed" : "done"
 }
 

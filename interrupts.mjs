@@ -1,3 +1,5 @@
+import { afterLeadTags } from "./turn.mjs"
+
 // The user stopping a Claude Code turn, as the gateway alone can see it.
 //
 // magpie only ever sees the requests and replies of a conversation, and
@@ -21,7 +23,7 @@ export const NOTE = "[Request interrupted by user"
 // the note in one text part: "" when it isn't one, else "tool" or "reply"
 export function noteKind(text) {
   if (typeof text !== "string") return ""
-  const t = text.trimStart()
+  const t = afterLeadTags(text)
   if (!t.startsWith(NOTE)) return ""
   return t.includes("for tool use") ? "tool" : "reply"
 }
