@@ -2100,6 +2100,32 @@ test("status screen: showQuery off leaves the title out; failed, empty or subage
   expect(payloads().at(-1)).toMatchObject({ kind: "title", seq: 2, sessionTitle: `${"x".repeat(119)}…` })
 })
 
+test("title cache: a title found under agent+folder follows the session id to later turns and pushes", async () => {
+  const o = { minMinutes: 0, cooldownSeconds: 0, channels: [ntfy], screen: { enabled: true, topic: "scr", server: SCR, heartbeatSeconds: 0, format: "json" } }
+  // the first request has no session id: its turn is keyed by agent + folder
+  const first = ctx("anthropic", { session: "", cwd: "/work/ledger", options: o, query: "fix the tests" })
+  onRequest(aUser, first); onResponse(aFinal, first); await settled()
+  // the title request carries the session id and joins that anonymous turn
+  const t = ctx("anthropic", { session: "sess-late", cwd: "", options: o })
+  onRequest(titleReq("fix the tests"), t); onResponse(titleReply("Fix the ledger tests"), t); await settled()
+  // the next request carries the session id: a new base, same session, cached title
+  const second = ctx("anthropic", { session: "sess-late", cwd: "/work/ledger", options: o, query: "next" })
+  onRequest(aUser, second); onResponse(aFinal, second); await settled()
+  const scr = scrCalls().filter((m) => m.topic === "scr").map((m) => JSON.parse(m.message))
+  expect(scr.filter((e) => e.kind === "start").at(-1)).toMatchObject({ sessionTitle: "Fix the ledger tests", project: "ledger", session: "sess-late" })
+  expect(scr.filter((e) => e.kind === "done").at(-1)).toMatchObject({ sessionTitle: "Fix the ledger tests", project: "ledger" })
+  const push = scrCalls().filter((m) => m.topic === "t-123").at(-1)
+  expect(push.message).toContain("Session title: Fix the ledger tests")
+  // push events keep both project and session title for downstream parsers
+  const turn = { base: "s:sess-late", session: "sess-late", agent: "claude", model: "claude-opus", cwd: "/work/ledger" }
+  const done = message(turn, 5_000, true, "", options({ channels: [ntfy] }))
+  expect(done.body).toContain("Session title: Fix the ledger tests")
+  expect(done.event).toMatchObject({ kind: "done", project: "ledger", sessionTitle: "Fix the ledger tests", seconds: 5 })
+  const stopped = interruptedMessage(turn, 5_000, options({ channels: [ntfy], lang: "zh" }), "tool")
+  expect(stopped.body).toContain("会话标题: Fix the ledger tests")
+  expect(stopped.event).toMatchObject({ kind: "interrupted", project: "ledger", sessionTitle: "Fix the ledger tests", by: "tool" })
+})
+
 test("a Claude Code title request without the screen changes nothing", async () => {
   const f = fx("agent-queued-01")
   const c = await exchange("anthropic", f.body, f.reply, { session: f.session })
@@ -2169,4 +2195,11 @@ test("titles.mjs: cleanTitle reads every reply shape; the title book is bounded 
   book.remember("d", "D", 2000)
   book.clear()
   expect(book.title("d")).toBe("")
+  // titles are also indexed by session id, so a base change keeps the title
+  expect(book.remember("a:claude|/work/x", "Across bases", 10, "sess-x")).toBe("")
+  expect(book.title("s:sess-x", "sess-x")).toBe("Across bases")
+  expect(book.remember("s:sess-x", "Across bases", 20, "sess-x")).toBeNull()
+  book.defer("a:claude|/work/x", "Held", "", 30, "sess-y")
+  expect(book.takePending("s:sess-y", "sess-y")).toEqual({ text: "Held", prev: "", at: 30 })
+  expect(book.takePending("a:claude|/work/x")).toBeUndefined()
 })

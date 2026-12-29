@@ -169,6 +169,9 @@ const modelOf = (ctx, body) => ctx?.model ?? body?.model ?? ""
 const sessionOf = (ctx) => typeof ctx?.session === "string" ? ctx.session : ""
 const sameList = (a, b) => a.length === b.length && a.every((x, i) => x === b[i])
 const projectOf = (turn) => turn.cwd ? turn.cwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop() : ""
+// once Claude Code has named the session, every later event and push of it
+// carries the cached title; look it up by base, then by session id
+const sessionTitleOf = (turn) => titleBook.title(turn?.base, turn?.session)
 // every screen title ends with the project, so several sessions running at
 // once on the same topic can still be told apart in the ntfy app
 const titled = (title, turn) => { const p = projectOf(turn); return p ? `${title} · ${p}` : title }
@@ -512,13 +515,15 @@ export function interruptedMessage(turn, ms, o, by = "reply") {
   const title = `⏹ ${agent} ${w.interrupted}${project ? ` · ${project}` : ""}`
   const fields = [{ label: w.agent, value: agent }, { label: w.took, value: duration(ms, w) }]
   if (turn.model) fields.push({ label: w.model, value: turn.model })
+  const st = sessionTitleOf(turn)
   const lines = [`${w.took} ${duration(ms, w)}`]
   if (turn.model) lines.push(`${w.model}: ${turn.model}`)
+  if (st) lines.push(`${w.sessionTitle}: ${st}`)
   const ul = usageLine(turn.usage, o.screen.contextWindow, w)
   if (ul) lines.push(ul)
   return {
     title, body: lines.join("\n"), ok: false, tag: "warning", fields, excerpt: "", lang: o.lang,
-    event: { kind: "interrupted", by, agent: turn.agent, model: turn.model, project, seconds: Math.round(ms / 1000) },
+    event: { kind: "interrupted", by, agent: turn.agent, model: turn.model, project, ...(st ? { sessionTitle: st } : {}), seconds: Math.round(ms / 1000) },
   }
 }
 
@@ -570,7 +575,7 @@ function usageLine(u, window, w) {
 function sendScreen(o, ch, turn, kind, title, body, fields, priority, tags) {
   turn.seq = (turn.seq ?? 0) + 1
   // once Claude Code has named the session, every event of it says so
-  const known = titleBook.title(turn.base)
+  const known = sessionTitleOf(turn)
   const event = {
     v: 1, kind, seq: turn.seq, time: now(), turn: turn.id ?? "",
     agent: turn.agent, agentName: agentLabel(turn.agent), model: turn.model,
@@ -594,7 +599,7 @@ function screenStart(o, ch, turn, restarted) {
   const lines = []
   if (turn.model) lines.push(`${w.model}: ${turn.model}`)
   if (turn.via?.length) lines.push(`${w.via}: ${turn.via.join(" → ")}`)
-  const st = titleBook.title(turn.base)
+  const st = sessionTitleOf(turn)
   if (st) lines.push(`${w.sessionTitle}: ${st}`)
   const ul = usageLine(turn.usage, o.screen.contextWindow, w)
   if (ul) lines.push(ul)
@@ -718,8 +723,8 @@ function screenTitle(o, ch, turn, text, prev) {
 // right after a new top-level turn's start: a title that replied before any
 // turn of its session existed is published now (seq 2)
 function emitPendingTitle(o, ch, turn) {
-  const p = titleBook.takePending(turn.base)
-  if (!p || !o.screen.showQuery || titleBook.title(turn.base) !== p.text) return
+  const p = titleBook.takePending(turn.base, turn.session)
+  if (!p || !o.screen.showQuery || sessionTitleOf(turn) !== p.text) return
   screenTitle(o, ch, turn, p.text, p.prev)
 }
 
@@ -735,10 +740,11 @@ function titleReply(reply, ctx, info) {
   const t = now()
   const found = titleTurn(info, t)
   if (!found.base) return
-  const prev = titleBook.remember(found.base, text, t)
+  const session = info.session || found.turn?.session || ""
+  const prev = titleBook.remember(found.base, text, t, session)
   if (prev === null) return // asked again, same title: nothing new to say
   if (found.turn) { screenTitle(o, ch, found.turn, text, prev); return }
-  titleBook.defer(found.base, text, prev, t)
+  titleBook.defer(found.base, text, prev, t, session)
 }
 
 // the status screen's heartbeat: a timer while a top-level turn runs, re-armed
@@ -775,8 +781,10 @@ export function message(turn, ms, ok, text, o) {
   const title = `${ok ? "✅" : "❌"} ${agent} ${ok ? w.done : w.failed}${project ? ` · ${project}` : ""}`
   const fields = [{ label: w.agent, value: agent }, { label: w.took, value: duration(ms, w) }]
   if (turn.model) fields.push({ label: w.model, value: turn.model })
+  const st = sessionTitleOf(turn)
   const lines = [`${w.took} ${duration(ms, w)}`]
   if (turn.model) lines.push(`${w.model}: ${turn.model}`)
+  if (st) lines.push(`${w.sessionTitle}: ${st}`)
   const ul = usageLine(turn.usage, o.screen.contextWindow, w)
   if (ul) lines.push(ul)
   let excerpt = ""
@@ -789,7 +797,7 @@ export function message(turn, ms, ok, text, o) {
   }
   return {
     title, body: lines.join("\n"), ok, fields, excerpt, lang: o.lang,
-    event: { kind: ok ? "done" : "failed", agent: turn.agent, model: turn.model, project, seconds: Math.round(ms / 1000) },
+    event: { kind: ok ? "done" : "failed", agent: turn.agent, model: turn.model, project, ...(st ? { sessionTitle: st } : {}), seconds: Math.round(ms / 1000) },
   }
 }
 

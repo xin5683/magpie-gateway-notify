@@ -98,7 +98,7 @@ const event = JSON.parse(envelope.message)   // 结构化事件
 | `cwd` | string | agent 的工作目录；没有时为 `""` |
 | `via` | string[] | 请求经过的电脑列表，agent 所在电脑在前（如 `["xinhe-pc"]`）；agent 就跑在网关本机时为 `[]` |
 | `session` | string | magpie 传递的会话 id；没有时为 `""`（此时按 agent + 目录归并回合） |
-| `sessionTitle` | string | **可选**：该会话的标题（Claude Code 自动为会话生成的名字）。只在已知该会话标题时出现：`title` 事件里是新标题，之后该会话的所有事件都带最近的标题。`showQuery: false` 时不采集，字段始终不出现 |
+| `sessionTitle` | string | **可选**：该会话的标题（Claude Code 自动为会话生成的名字）。只在已知该会话标题时出现：`title` 事件里是新标题，之后该会话的所有事件（以及推送事件）都带最近的标题；标题同时按 `session` 缓存，跨 base（例如首个请求没有 session id、后续请求才带上）也能沿用。`showQuery: false` 时不采集，字段始终不出现 |
 | `title` | string | 可读标题（与 `envelope.title` 相同；以 ` · <project>` 结尾，没有项目时不加） |
 | `text` | string | 可读正文（`format: "text"` 时的 `message`）；可能为 `""` 或某些事件没有 |
 | `contextTokens` | integer ≥ 0 | **可选**：回合最近一次模型回复后的上下文占用（tokens）= `inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens`。该回合还没收到任何回复时不出现 |
@@ -151,7 +151,7 @@ Claude Code 运行过程中会自动给会话起标题，并用一个不带工�
 - **首次生成**标题时发一条；之后标题被改成不同的内容时再发一条（带 `previousTitle`）。Claude Code 再次询问但得到相同标题时不重复发。
 - 标题生成由 Claude Code 自己决定时机：初始标题在 TUI 会话开场时几乎必然发出（SDK / `-p` 非交互模式不会自动生成），kebab-case 改名只在特定操作后出现，短会话可能没有；`showQuery: false` 时整体关闭。
 - 属于会话（`session`），不是回合步骤：不开启也不结束回合，可能穿插在回合的任意位置（通常紧跟 `start`），也可能在回合 `done` 之后才到（见 §4 的规则）。
-- 发出后，该会话之后的所有事件都带 `sessionTitle` 字段；同一会话的新回合 `start` 的正文里也会列出会话标题。
+- 发出后，该会话之后的所有事件都带 `sessionTitle` 字段；同一会话的新回合 `start` 的正文里也会列出会话标题。标题不只按 base 缓存，也按 `session` 缓存：Claude Code 的首个请求没有 session id、后续请求补上，或标题请求与回合的 base 不一致时，后续回合和推送仍会沿用标题。
 - 标题回复失败、回复为空、或 `screen.showQuery` 为 `false` 时不发（标题由对话内容概括而来，随 `showQuery` 一起关闭）。
 
 | 字段 | 类型 | 说明 |

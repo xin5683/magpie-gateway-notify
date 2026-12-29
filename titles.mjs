@@ -54,32 +54,45 @@ export function cleanTitle(raw) {
 // most `limit` entries (the oldest goes) and drops entries untouched for
 // `stale` ms; clear() forgets everything.
 export function createTitleBook({ limit = 500, stale = 24 * 3600 * 1000 } = {}) {
-  const titles = new Map()  // base -> { text, at }
-  const pending = new Map() // base -> { text, prev, at }
-  const ended = new Map()   // base -> { turn, at }
+  const titles = new Map()    // base -> { text, at }
+  const sessions = new Map()  // session id -> { text, at }
+  const pending = new Map()   // base or s:<session> -> { text, prev, at }
+  const ended = new Map()     // base -> { turn, at }
   const keep = (map, key, value) => {
     map.delete(key)
     map.set(key, value)
     while (map.size > limit) map.delete(map.keys().next().value)
   }
+  const sessionKey = (session) => session ? `s:${session}` : ""
+  const title = (base, session) => titles.get(base)?.text || (session ? sessions.get(session)?.text : "") || ""
   return {
-    // the session's latest title; "" before its first
-    title: (base) => titles.get(base)?.text ?? "",
+    // the session's latest title; "" before its first. The title is looked up
+    // by its base, then by the session id: an adapter may open the first turn
+    // without a session id (base agent+folder) and send it on later requests,
+    // or a title request and its turn may disagree about which they carry.
+    title,
     // record a new title; answers the previous one, or null when the title
     // is the one already known (nothing new to publish)
-    remember(base, text, at) {
-      const prev = titles.get(base)?.text ?? ""
+    remember(base, text, at, session = "") {
+      const prev = title(base, session)
       if (prev === text) return null
-      keep(titles, base, { text, at })
-      pending.delete(base)
+      if (base) keep(titles, base, { text, at })
+      if (session) keep(sessions, session, { text, at })
+      if (base) pending.delete(base)
+      if (session) pending.delete(sessionKey(session))
       return prev
     },
     // hold a title that has no turn to go out under yet, for the next start
-    defer: (base, text, prev, at) => keep(pending, base, { text, prev, at }),
+    defer(base, text, prev, at, session = "") {
+      const value = { text, prev, at }
+      if (base) keep(pending, base, value)
+      if (session) keep(pending, sessionKey(session), value)
+    },
     // the held title, if any; taken once
-    takePending(base) {
-      const p = pending.get(base)
-      if (p) pending.delete(base)
+    takePending(base, session = "") {
+      const sk = sessionKey(session)
+      const p = (sk ? pending.get(sk) : undefined) ?? pending.get(base)
+      if (p) for (const [k, v] of pending) if (v === p) pending.delete(k)
       return p
     },
     // the last top-level turn that ended in the session
@@ -99,8 +112,8 @@ export function createTitleBook({ limit = 500, stale = 24 * 3600 * 1000 } = {}) 
     },
     // drop entries untouched for `stale` ms
     prune(t) {
-      for (const m of [titles, pending, ended]) for (const [k, v] of m) if (t - v.at > stale) m.delete(k)
+      for (const m of [titles, sessions, pending, ended]) for (const [k, v] of m) if (t - v.at > stale) m.delete(k)
     },
-    clear() { titles.clear(); pending.clear(); ended.clear() },
+    clear() { titles.clear(); sessions.clear(); pending.clear(); ended.clear() },
   }
 }
