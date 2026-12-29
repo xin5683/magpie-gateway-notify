@@ -12,7 +12,7 @@
 // nothing is awaited on the request's path: a broken channel must never
 // touch the request.
 import { hasTools, opensTurn, ending, firstWords, compacting, continued, background, subagent, progressSummary, recap, titleAsk, toolCalls, toolBrief, usageOf } from "./turn.mjs"
-import { createWatcher, interruptNote } from "./interrupts.mjs"
+import { interruptNote } from "./interrupts.mjs"
 import { send, usable } from "./channels.mjs"
 import { cleanTitle, createTitleBook } from "./titles.mjs"
 
@@ -70,10 +70,11 @@ export const defaults = {
   minMinutes: 3,
   cooldownSeconds: 30,
   errors: true,
-  // the user stopped the turn (Esc in Claude Code): the turn closes as
-  // interrupted (push + screen terminal event) instead of waiting for a
-  // failure hold or staying open. Claude Code only; needs the session's
-  // transcript readable (or the next request carrying the interrupt note).
+  // the user stopped the turn (Esc in Claude Code): when the next request
+  // carries Claude Code's interrupt note, the old turn closes as interrupted
+  // (push + screen terminal event) instead of being restarted as a new turn.
+  // Only what reaches the gateway is read; the client's files are never
+  // needed, so a remote gateway works the same as a local one.
   interrupts: true,
   failureHoldSeconds: 60,
   agents: [],
@@ -203,8 +204,7 @@ function forget(key) {
   const t = turns.get(key)
   if (t?.failed) cancel(t.failed.timer)
   if (t?.heartbeat) cancel(t.heartbeat)
-  if (t?.watch) t.watch.stop()
-  if (t) { t.heartbeat = null; t.failed = null; t.watch = null }
+  if (t) { t.heartbeat = null; t.failed = null }
   turns.delete(key)
 }
 
@@ -269,8 +269,8 @@ export function onRequest(body, ctx) {
     if (!hasTools(body, protocol)) return undefined
     let turn = turns.get(key)
     // the first request after an Esc carries Claude Code's interrupt note: a
-    // turn still open here was cut short by the user, whether the watcher
-    // couldn't read the transcript or the note arrived with the next request
+    // turn still open here was cut short by the user (whether the Esc came
+    // during the model's reply or while a tool ran)
     if (turn && !turn.nested && o.interrupts) {
       const cut = interruptNote(body, protocol)
       if (cut) {
@@ -311,7 +311,7 @@ export function onRequest(body, ctx) {
       turn = {
         key, base, start: t, seen: t, agent, model: modelOf(ctx, body), cwd: ctx.cwd ?? "", via: viaOf(ctx), query: "",
         session: sessionOf(ctx), id: hash(`${key}|${t}`), seq: 0,
-        busy: 0, waiting: false, nested, failed: null, background: new Map(), compactedAt: 0, lastTool: null, heartbeat: null, paused: false, usage: null, watch: null,
+        busy: 0, waiting: false, nested, failed: null, background: new Map(), compactedAt: 0, lastTool: null, heartbeat: null, paused: false, usage: null,
       }
       turns.set(key, turn)
       if (!nested) { latest.set(base, key); opened = true }
@@ -321,9 +321,6 @@ export function onRequest(body, ctx) {
     // leave it out of the first call) takes the project name from later ones
     if (turn && !turn.nested && !turn.cwd && typeof ctx.cwd === "string" && ctx.cwd) turn.cwd = ctx.cwd
     if (turn && !turn.nested && !turn.session && typeof ctx.session === "string" && ctx.session) turn.session = ctx.session
-    // Esc has no gateway event of its own: watch Claude Code's transcript
-    // while the turn is open for the interrupt entry it writes on Esc
-    if (turn && !turn.nested) watchTurn(o, screen, turn)
     const bg = background(body, protocol)
     if (restarted || bg.launched.length || bg.stopped.length || bg.interim.length) turn.paused = false
     for (const id of bg.launched) {
@@ -414,8 +411,9 @@ export function onResponse(reply, ctx) {
       closeTurn(key, { ...turn, model }, now(), true, end.text, o, screen)
       return
     }
-    // agents retry 429s and 5xx on their own, and Esc arrives as a failure
-    // too: hold the push, and drop it if the conversation goes on
+    // agents retry 429s and 5xx on their own, and a reply stopped with Esc
+    // reaches magpie as a failure too (with no reason to tell them apart):
+    // hold the push, and drop it if the conversation goes on
     const at = now()
     stopBeat(turn)
     const timer = later(() => {
@@ -486,10 +484,12 @@ function closeTurn(key, snap, t, ok, text, o, screen) {
   titleBook.rememberEnded(snap, now())
 }
 
-// a turn the user stopped (Esc in Claude Code): its own push (same
-// minMinutes/cooldown gates as done and failed) and a screen terminal event,
-// kind "failed" with interrupted: true so readers that only know the eight
-// kinds still see the turn close (screen.mjs, notify_gw, the LCD client)
+// a turn the user stopped (Esc in Claude Code), seen from the interrupt note
+// in the next request: its own push (same minMinutes/cooldown gates as done
+// and failed) and a screen terminal event, kind "failed" with interrupted:
+// true so readers that only know the eight kinds still see the turn close
+// (screen.mjs, notify_gw, the LCD client). The elapsed time runs to the
+// request that carried the note, the first moment the gateway can know.
 function closeInterruptedTurn(key, snap, t, by, o, screen) {
   const ms = Math.max(0, t - snap.start)
   if (o.channels.length && ms >= o.minMinutes * 60_000 && now() - (sentAt.get(key) ?? -Infinity) >= o.cooldownSeconds * 1000) {
@@ -503,21 +503,6 @@ function closeInterruptedTurn(key, snap, t, by, o, screen) {
     }, 3, ["warning"])
   }
   titleBook.rememberEnded(snap, now())
-}
-
-// watch the session's transcript for Claude Code's interrupt entry while the
-// turn is open; only a top-level Claude Code turn with a session id
-function watchTurn(o, screen, turn) {
-  if (!o.interrupts || turn.watch || turn.nested || turn.agent !== "claude" || !turn.session) return
-  turn.watch = createWatcher({
-    session: turn.session, later, cancel,
-    onInterrupt: (by) => {
-      const t = now()
-      if (turns.get(turn.key) !== turn) return
-      forget(turn.key)
-      closeInterruptedTurn(turn.key, { ...turn }, t, by, o, screen)
-    },
-  })
 }
 
 export function interruptedMessage(turn, ms, o, by = "reply") {

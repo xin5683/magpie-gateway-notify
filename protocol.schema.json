@@ -48,7 +48,7 @@
     "background": { "type": "integer", "minimum": 1, "description": "waiting 专用：仍在运行的后台代理数量" },
     "state": { "enum": ["tool", "waiting", "thinking"], "description": "heartbeat 专用：当前状态" },
     "ok": { "type": "boolean", "description": "done / failed 专用：done 为 true，failed 为 false" },
-    "interrupted": { "const": true, "description": "failed 专用（可选）：这一回合是被用户在 Claude Code 里中断（Esc）的，不是请求失败；此时 by 必然出现" },
+    "interrupted": { "const": true, "description": "failed 专用（可选）：这一回合是被用户在 Claude Code 里中断（Esc）的，不是请求失败（下一次请求携带中断标记到达时发出）；此时 by 必然出现" },
     "by": { "enum": ["tool", "reply"], "description": "interrupted 为 true 时出现：中断发生在工具执行期间（tool）还是模型回复期间（reply）" },
     "excerpt": { "type": "string", "description": "done / failed：最终回答摘要（includeText 开且有文本时出现）" },
     "contextTokens": { "type": "integer", "minimum": 0, "description": "回合最近一次模型回复后的上下文占用（tokens）= inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens；该回合还没有收到任何回复时不出现" },

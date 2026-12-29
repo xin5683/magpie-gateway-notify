@@ -4,7 +4,7 @@
 
 ## 1. 能力总览（能收到什么）
 
-这个状态屏幕能提供的能力，就是下面 8 种事件。一次模型运行（一个**回合**）从 `start` 开始，中途按实际情况穿插 `tool` / `resume` / `waiting` / `heartbeat`，最后以 `done` 或 `failed` 结束（用户在 Claude Code 里按 Esc 中断也会立即以 `failed` 结束，并带 `interrupted: true` 与 `by`，不新增 `kind`）；Claude Code 自动为会话生成或更新标题时，还会随时插入一条 `title`（会话级事件，见 §5）：
+这个状态屏幕能提供的能力，就是下面 8 种事件。一次模型运行（一个**回合**）从 `start` 开始，中途按实际情况穿插 `tool` / `resume` / `waiting` / `heartbeat`，最后以 `done` 或 `failed` 结束（用户在 Claude Code 里按 Esc 中断后，下一次请求到达网关时旧回合会以 `failed` 结束，并带 `interrupted: true` 与 `by`，不新增 `kind`）；Claude Code 自动为会话生成或更新标题时，还会随时插入一条 `title`（会话级事件，见 §5）：
 
 | 能力（`kind`） | 什么时候提交 | 能拿到什么 |
 |---|---|---|
@@ -15,7 +15,7 @@
 | `waiting` 等待后台代理 | 主回复结束，但 Claude Code 启动的后台代理还在运行 | 仍在运行的后台代理数量 `background` |
 | `heartbeat` 仍在运行 | 回合安静超过 `heartbeatSeconds` 时周期性提交（设为 `0` 关闭） | 当前状态 `state`（`tool` / `waiting` / `thinking`）、正在跑的工具 `tool`、已运行时间 `elapsedMs` / `seconds`、提问 `query`（`showQuery` 可关） |
 | `done` 完成 | 模型给出最终回答、不再请求工具 | 整个回合的耗时 `elapsedMs` / `seconds`；`includeText` 开启时还有回答摘要 `excerpt` |
-| `failed` 失败 | 请求失败且 `failureHoldSeconds` 内没有重试或新消息；或者 Claude Code 里用户按 Esc 中断了回合（立即发出，带 `interrupted: true` 与 `by`） | 整个回合的耗时 `elapsedMs` / `seconds`（按失败/中断发生时刻计）；中断时还有 `interrupted: true`、`by`（`tool` 工具执行中 / `reply` 模型回复中） |
+| `failed` 失败 | 请求失败且 `failureHoldSeconds` 内没有重试或新消息；或者 Claude Code 里用户按 Esc 中断了回合（下一次请求带着中断标记到达时发出，带 `interrupted: true` 与 `by`） | 整个回合的耗时 `elapsedMs` / `seconds`（按失败/中断发生时刻计；中断取关闭时刻，即下一次请求到达时）；中断时还有 `interrupted: true`、`by`（`tool` 工具执行中 / `reply` 模型回复中） |
 
 一个回合的典型序列：
 
@@ -236,12 +236,12 @@ Claude Code 运行过程中会自动给会话起标题，并用一个不带工�
 
 ### `done` / `failed` — 回合结束
 
-`done`：模型给出最终回答，不再请求工具。`failed`：请求失败（`errors: true`），或用户在 Claude Code 里按 Esc 中断了回合（`interrupts: true`，默认开）。失败事件会先等待 `failureHoldSeconds`，若期间回合继续（重试或你发了新消息）则丢弃，因此发出的 `failed` 一定是最终结果；中断事件不等 hold，立即发出，标题为 `⏹ <Agent> 已中断 · <project>`。
+`done`：模型给出最终回答，不再请求工具。`failed`：请求失败（`errors: true`），或用户在 Claude Code 里按 Esc 中断了回合（`interrupts: true`，默认开）。失败事件会先等待 `failureHoldSeconds`，若期间回合继续（重试或你发了新消息）则丢弃，因此发出的 `failed` 一定是最终结果；中断事件不等 hold，在下一次请求到达时立即关闭旧回合，标题为 `⏹ <Agent> 已中断 · <project>`。
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `ok` | boolean | `done` 为 `true`，`failed` 为 `false`（包括中断） |
-| `elapsedMs` | integer ≥ 0 | 回合开始 → 结束（失败取失败发生时刻，不含 hold 等待；中断取中断发生时刻） |
+| `elapsedMs` | integer ≥ 0 | 回合开始 → 结束（失败取失败发生时刻，不含 hold 等待；中断取关闭时刻，即下一次请求到达时） |
 | `seconds` | integer | `Math.round(elapsedMs / 1000)` |
 | `excerpt` | string | 仅当 `includeText` 开启且最终回答有文本时出现：回答折叠为一行，超过 `maxTextLength`（默认 200）截断并加 `…` |
 | `interrupted` | boolean | 仅中断事件出现，固定为 `true`：这一回合被用户 Esc 中断，不是请求失败 |
@@ -255,7 +255,7 @@ Claude Code 运行过程中会自动给会话起标题，并用一个不带工�
 {"v":1,"kind":"failed","seq":6,"time":1798338490000,"turn":"k2ab9x","…":"…","ok":false,"interrupted":true,"by":"tool","elapsedMs":240000,"seconds":240,"title":"⏹ Claude Code 已中断 · magpie-gateway-notify","text":"用时 4 分钟\n模型: claude-opus-4-7"}
 ```
 
-中断的识别方式（仅 Claude Code，`interrupts: false` 可关）：插件在回合进行时读取本机 `~/.claude/projects/*/<session>.jsonl` 的追加内容，看到 Claude Code 写入的 `[Request interrupted by user]` / `[Request interrupted by user for tool use]` 即判定中断并立即关闭回合；读不到会话文件时（如网关在另一台机器上），退而求其次：下一次请求体里带着同样的中断标记时，先把旧回合按中断关闭，再开新回合。中断只对经过 magpie 网关的 Claude Code 回合生效，远程网关或其它 agent 仍按原逻辑（失败 hold / 新消息重启）。
+中断的识别方式（Claude Code，`interrupts: false` 可关）：只看到达网关的请求体，不读客户端文件。Claude Code 在按 Esc 后的下一次请求里会把 `[Request interrupted by user]`（回复中被中断）或 `[Request interrupted by user for tool use]`（工具执行中被中断）作为用户消息文本带给模型；插件在 `onRequest` 读到这个标记时，先把仍打开的旧回合按中断关闭（推送 + `failed` / `interrupted: true`），再把这次请求当作新回合开始。因为 Esc 本身不产生请求，通知会在你下一次发消息时到达；工具执行期间按 Esc 网关完全收不到信号，直到下一次请求。远程连接网关的 Claude Code（网关部署在另一台机器上）同样生效。
 
 ## 6. 优先级与标签
 
@@ -282,7 +282,7 @@ ntfy 优先级（1 最低 … 5 最高）与 tags：
 - **归类**：`turn` 是一次运行；`session` 归并同一 agent 会话的多次运行；`via` + `project` 表示运行发生在哪台电脑、哪个目录。
 - **会话标题**：`session` 的当前标题取该会话最新的 `title` 事件（按 `time`），或任意事件上的 `sessionTitle` 字段（已带最近标题，无需自己拼）。`title` 事件不开启也不结束回合，判断回合状态时忽略它即可；它可以出现在 `done`/`failed` 之后，不算新回合。
 - **上下文与缓存**：同一 `turn` 里取 `seq` 最大（或 `time` 最新）的带 `contextTokens` 的事件，就是该回合最近一次模型回复后的上下文占用与缓存命中率；这些字段只描述当前回合的最新一次回复，不做跨回合累加。想换算成窗口占比，消费端可自己拿 `contextTokens / 窗口大小` 计算，或配置 `screen.contextWindow` 让插件直接给出 `contextPercent`。它们只有数字，不受 `showQuery` / `showInputs` 影响。
-- **完整性**：一个回合可能没有 `tool`/`resume`（纯文本回答），可能没有 `waiting`，也可能直接 `start → done`；`title` 事件可能有也可能没有、位置不固定。正常结束或被用户中断一定有且只有一条终态事件 `done` 或 `failed`（中断是 `failed` 且 `interrupted: true`）。没有任何终态事件且不是中断的回合表示被意外打断（插件宿主重启、magpie 重启、连接中断）。
+- **完整性**：一个回合可能没有 `tool`/`resume`（纯文本回答），可能没有 `waiting`，也可能直接 `start → done`；`title` 事件可能有也可能没有、位置不固定。正常结束一定有且只有一条终态事件 `done` 或 `failed`。用户在 Claude Code 里按 Esc 中断后，若后续还有请求到达网关，旧回合会先补发一条 `failed`（`interrupted: true`）再开始新回合；若中断后不再发消息，网关收不到任何信号，该回合不会发出终态事件。没有任何终态事件的回合表示被意外打断或中断后没有后续请求（插件宿主重启、magpie 重启、连接中断）。
 - **隐私开关只删字段，不改变其它事件的 kind 和 seq**：`showQuery: false` → 没有 `query`，并且不采集会话标题（没有 `title` 事件，所有事件都没有 `sessionTitle`）；`showInputs: false` → 所有 `calls[].brief` 为 `""`；`includeText: false` → 没有 `excerpt`。
 - **判断是否结构化**：仅当 `screen.format` 为 `"json"`（默认）时，`JSON.parse(envelope.message)` 得到的对象才有 `v` 和 `kind`。`format: "text"` 时消息只是人类可读的 `text`。
 - **来源**：网关上的屏幕要处理其它 magpie 转发的请求，需开启 `allOrigins: true`；此时 `agent` 是真实客户端（`"claude"`），`via` 列出经过的电脑。
