@@ -2,7 +2,7 @@
 // serves it: bounded entries, secrets stripped, API and CSP behavior.
 import { afterEach, beforeEach, expect, test } from "bun:test"
 import { log, errorText, redact, entriesSince, clearLogs, stats } from "./logs.mjs"
-import { createLogServer } from "./main.mjs"
+import { createLogServer } from "./service.mjs"
 
 beforeEach(() => { clearLogs() })
 
