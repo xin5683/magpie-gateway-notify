@@ -6,8 +6,9 @@
   "use strict"
   var t = window.NotifyI18n.t
   var root = document.getElementById("root")
+  var SERVICE = !!(window.magpie && window.magpie.__notifyService)
 
-  var DEFAULTS = { enabled: true, channels: [], minMinutes: 3, cooldownSeconds: 30, errors: true, interrupts: true, agents: [], allOrigins: false, includeText: false, accounts: true, lang: "en" }
+  var DEFAULTS = { enabled: true, channels: [], minMinutes: 3, cooldownSeconds: 30, errors: true, interrupts: true, agents: [], allOrigins: false, includeText: false, accounts: true, lang: "en", port: 3499 }
   // the status screen's options, nested under "screen"
   var SCREEN = { enabled: false, server: "", topic: "", token: "", heartbeatSeconds: 60, showQuery: true, showInputs: true, format: "json", contextWindow: 0 }
   var FORMATS = [["json", "JSON (structured)"], ["text", "Text (readable everywhere)"]]
@@ -190,6 +191,104 @@
     }).then(function () { busy = false; if (full) render(); else renderBar() })
   }
 
+  // ---- troubleshooting log, served by main.mjs on the plugin's page service
+  var logState = { entries: [], seq: 0, stats: null, level: "all", error: false, timer: null, refs: null, note: ["", false] }
+  var LEVELS = [["all", "All levels"], ["info", "Info"], ["warn", "Warn"], ["error", "Error"]]
+
+  function logApi(path, opts) {
+    return fetch(new URL(path, window.location.href), Object.assign({ cache: "no-store" }, opts || {})).then(function (r) {
+      if (!r.ok) throw new Error(String(r.status))
+      return r.json()
+    })
+  }
+  function visibleLogs() {
+    return logState.entries.filter(function (e) { return logState.level === "all" || e.level === logState.level })
+  }
+  function loadLogs() {
+    return logApi("api/logs?since=" + logState.seq).then(function (d) {
+      if (!d || !d.ok) throw new Error("bad response")
+      logState.error = false
+      logState.stats = d.stats || null
+      if (Array.isArray(d.entries) && d.entries.length) {
+        d.entries.forEach(function (e) {
+          if (e && typeof e.n === "number" && e.n > logState.seq) { logState.entries.push(e); logState.seq = e.n }
+        })
+        if (logState.entries.length > 500) logState.entries = logState.entries.slice(-500)
+      }
+      if (typeof d.seq === "number" && d.seq > logState.seq) logState.seq = d.seq
+      renderLogList()
+    }).catch(function () {
+      logState.error = true
+      renderLogList()
+    })
+  }
+  function renderLogList() {
+    var refs = logState.refs
+    if (!refs) return
+    var list = refs.list
+    var stick = list.scrollHeight - list.scrollTop - list.clientHeight < 24
+    list.textContent = ""
+    var rows = visibleLogs()
+    if (logState.error) {
+      list.appendChild(el("div", "log-empty error", t("Log service unavailable")))
+    } else if (!rows.length) {
+      list.appendChild(el("div", "log-empty", t("No log entries yet")))
+    } else {
+      rows.forEach(function (e) {
+        var row = el("div", "log-line " + (e.level === "warn" || e.level === "error" ? e.level : "info"))
+        var extra = e.data && typeof e.data === "object" && Object.keys(e.data).length ? " " + JSON.stringify(e.data) : ""
+        row.append(
+          el("span", "log-time", new Date(e.t || 0).toLocaleTimeString()),
+          el("span", "log-level", e.level || "info"),
+          el("span", "log-area", e.area || "plugin"),
+          el("span", "log-msg", (e.message || "") + extra)
+        )
+        list.appendChild(row)
+      })
+    }
+    if (stick) list.scrollTop = list.scrollHeight
+    var st = logState.stats
+    var parts = []
+    if (st) {
+      parts.push(t("Entries") + " " + st.count + "/" + st.limit)
+      if (st.lastAt) parts.push(t("Last activity") + " " + new Date(st.lastAt).toLocaleTimeString())
+      if (st.sending) parts.push(t("Sending in flight") + " " + st.sending)
+      parts.push(t("Sent") + " " + st.sent + " · " + t("Failed") + " " + st.failed)
+    }
+    if (logState.note[0]) parts.push(logState.note[0])
+    refs.status.textContent = parts.join(" · ")
+    refs.status.className = "status log-status" + (logState.error || logState.note[1] ? " error" : "")
+  }
+  function copyLogs() {
+    var text = visibleLogs().map(function (e) {
+      var extra = e.data && typeof e.data === "object" && Object.keys(e.data).length ? " " + JSON.stringify(e.data) : ""
+      return new Date(e.t || 0).toISOString() + " [" + (e.level || "info") + "] " + (e.area || "plugin") + ": " + (e.message || "") + extra
+    }).join("\n")
+    var p
+    try { p = window.magpie.copy ? window.magpie.copy(text) : navigator.clipboard.writeText(text) } catch (e) { p = Promise.reject(e) }
+    Promise.resolve(p).then(function () {
+      logState.note = [t("Copied"), false]; renderLogList()
+    }).catch(function () {
+      logState.note = [t("Could not copy"), true]; renderLogList()
+    })
+  }
+  function clearLogs() {
+    logApi("api/clear", { method: "POST" }).then(function (d) {
+      logState.entries = []
+      if (d && typeof d.seq === "number") logState.seq = d.seq
+      if (d && d.stats) logState.stats = d.stats
+      logState.note = [t("Cleared"), false]
+      renderLogList()
+    }).catch(function () {
+      logState.error = true; renderLogList()
+    })
+  }
+  function startLogs() {
+    if (logState.timer) return
+    loadLogs()
+    logState.timer = setInterval(function () { if (!document.hidden) loadLogs() }, 2000)
+  }
+
   function render() {
     root.textContent = ""
     var head = el("header")
@@ -255,13 +354,48 @@
     sc.appendChild(sb)
     root.appendChild(sc)
 
+    var lg = el("section")
+    var lh = el("div", "head")
+    lh.appendChild(el("h2", "", t("Logs (troubleshooting)")))
+    var actions = el("div", "log-actions")
+    var curLevel = LEVELS.filter(function (l) { return l[0] === logState.level })[0] || LEVELS[0]
+    actions.appendChild(menu(t(curLevel[1]), LEVELS.map(function (l) { return [l[0], t(l[1])] }), logState.level, function (v) {
+      logState.level = v; render()
+    }))
+    var copyBtn = el("button", "quiet", t("Copy logs"))
+    copyBtn.type = "button"
+    copyBtn.addEventListener("click", copyLogs)
+    var clearBtn = el("button", "quiet", t("Clear logs"))
+    clearBtn.type = "button"
+    clearBtn.addEventListener("click", clearLogs)
+    actions.append(copyBtn, clearBtn)
+    lh.appendChild(actions)
+    lg.appendChild(lh)
+    lg.appendChild(el("p", "log-hint", t("The latest 500 log entries are kept in memory for troubleshooting and cleared when the plugin restarts.")))
+    var lb = el("div", "box")
+    var logStatus = el("div", "status log-status")
+    var logList = el("div", "log-list")
+    lb.append(logStatus, logList)
+    lg.appendChild(lb)
+    root.appendChild(lg)
+    logState.refs = { list: logList, status: logStatus }
+    renderLogList()
+
     root.appendChild(bar)
     renderBar()
   }
 
   window.NotifyI18n.onChange(function () { if (draft) render() })
   window.magpie.ready.then(function () { return window.magpie.options.get() }).then(function (o) {
-    saved = fill(o); draft = fill(o); render()
+    // The static page cannot fetch anything (magpie's frame has
+    // connect-src 'none'). Move it to the plugin's own page service, which
+    // serves the same page and the log API; the service's bridge marks
+    // __notifyService so this runs once.
+    if (!SERVICE) {
+      var base = window.magpie.service || ("http://127.0.0.1:" + (Number(o && o.port) || 3499) + "/")
+      if (base) { if (!/\/$/.test(base)) base += "/"; window.location.replace(base); return }
+    }
+    saved = fill(o); draft = fill(o); render(); startLogs()
   }).catch(function () {
     root.textContent = t("Could not read the settings")
   })

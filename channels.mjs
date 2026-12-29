@@ -7,18 +7,30 @@ import { card } from "./feishu.mjs"
 const TIMEOUT = 10_000
 
 async function post(url, body, headers = {}, form = false) {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "content-type": form ? "application/x-www-form-urlencoded" : "application/json", ...headers },
-    body: form ? new URLSearchParams(body).toString() : JSON.stringify(body),
-    signal: AbortSignal.timeout(TIMEOUT),
-  })
-  // the IM robots answer 200 with an error code in the body
-  let data
-  try { data = await res.json() } catch {}
-  const code = data?.code ?? data?.errcode ?? data?.StatusCode
-  const okBody = data?.ok !== false && (code == null || code === 0 || code === 200)
-  return res.ok && okBody ? { ok: true, status: res.status } : { ok: false, status: res.status, error: String(data?.msg ?? data?.errmsg ?? data?.description ?? data?.errorDescription ?? data?.message ?? res.statusText ?? "").slice(0, 200) }
+  // An explicit controller and timer, cleared in finally: a channel socket
+  // that stalls must fail on its own instead of holding the send forever.
+  const ctl = new AbortController()
+  const timer = setTimeout(() => ctl.abort(), TIMEOUT)
+  timer.unref?.()
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": form ? "application/x-www-form-urlencoded" : "application/json", ...headers },
+      body: form ? new URLSearchParams(body).toString() : JSON.stringify(body),
+      signal: ctl.signal,
+    })
+    // the IM robots answer 200 with an error code in the body
+    let data
+    try { data = await res.json() } catch {}
+    const code = data?.code ?? data?.errcode ?? data?.StatusCode
+    const okBody = data?.ok !== false && (code == null || code === 0 || code === 200)
+    return res.ok && okBody ? { ok: true, status: res.status } : { ok: false, status: res.status, error: String(data?.msg ?? data?.errmsg ?? data?.description ?? data?.errorDescription ?? data?.message ?? res.statusText ?? "").slice(0, 200) }
+  } catch (e) {
+    if (ctl.signal.aborted) throw new Error(`timed out after ${TIMEOUT / 1000}s`)
+    throw e
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 const trimSlash = (s) => String(s).replace(/\/+$/, "")

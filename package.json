@@ -1,16 +1,18 @@
 {
   "name": "@magpie-community/gateway-notify",
-  "version": "0.6.5",
+  "version": "0.6.6",
   "description": "A push to your phone or team chat when an agent's turn is done or an account is signed out — and a live status screen of every step on an ntfy topic: ntfy, Bark, Gotify, Server酱, Feishu, DingTalk, WeCom, Telegram or a webhook",
   "type": "module",
-  "files": ["notify.hooks.mjs", "interrupts.mjs", "turn.mjs", "titles.mjs", "channels.mjs", "feishu.mjs", "screen.mjs", "page/*.html", "page/*.js", "page/*.css", "README.md", "PROTOCOL.md", "protocol.schema.json"],
-  "keywords": ["magpie", "magpie-gateway", "magpie-hooks", "notification", "ntfy", "bark", "gotify", "feishu", "dingtalk", "telegram", "status"],
+  "main": "./main.mjs",
+  "files": ["notify.hooks.mjs", "interrupts.mjs", "turn.mjs", "titles.mjs", "channels.mjs", "feishu.mjs", "screen.mjs", "logs.mjs", "main.mjs", "page/*.html", "page/*.js", "page/*.css", "README.md", "PROTOCOL.md", "protocol.schema.json"],
+  "keywords": ["magpie", "magpie-gateway", "magpie-hooks", "magpie-page", "magpie-plugin", "notification", "ntfy", "bark", "gotify", "feishu", "dingtalk", "telegram", "status"],
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/xin5683/magpie-gateway-notify.git" },
   "magpie": {
     "hooks": "./notify.hooks.mjs",
-    "page": { "title": "Notify", "titles": { "zh": "通知", "zh-TW": "通知", "ja": "通知", "de": "Benachrichtigungen" }, "file": "page/index.html" },
+    "page": { "title": "Notify", "titles": { "zh": "通知", "zh-TW": "通知", "ja": "通知", "de": "Benachrichtigungen" }, "file": "page/index.html", "service": { "port": 3499, "option": "port" } },
     "options": {
+      "port": 3499,
       "enabled": true,
       "channels": [{ "type": "ntfy", "topic": "" }],
       "minMinutes": 3,

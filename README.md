@@ -170,6 +170,8 @@ If GitHub is slow from the gateway, `MAGPIE_MIRRORS=on MAGPIE_GITHUB_MIRROR=http
 
 The plugin has a page in magpie's sidebar (Plugins group): add, edit and pause channels, set when it sends, turn every push on or off, and set up the status screen (server, topic, token, heartbeat, privacy switches), without editing a file. The switch at the top is the `enabled` option; the rest of the page edits the options below and saves them whole, so a field it has no box for (a webhook's `headers`, a Gotify channel's `extras`) is kept. Pushes are never sent from the page itself. Saving restarts the plugin host (magpie does that for every options change), so open turns held in memory are forgotten.
 
+The bottom of the page shows a troubleshooting log: the latest 500 turn, send and error entries, kept in memory and cleared when the plugin restarts. Channel URLs, tokens and reply text are never written to it. The page is served by a small loopback service of the plugin (`main.mjs`, port `3499`, option `port`) so it can read these logs; it stays on `127.0.0.1` and magpie's web mode proxies it behind its login.
+
 ## Options
 
 ```jsonc

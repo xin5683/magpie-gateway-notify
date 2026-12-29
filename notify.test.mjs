@@ -9,6 +9,7 @@ import { opensTurn, ending, hasTools, firstWords, compacting, continued, notific
 import { send, usable } from "./channels.mjs"
 import { cleanTitle, createTitleBook } from "./titles.mjs"
 import { parseArgs, formatMessage, parsePayload, jsonLine, createRenderer } from "./screen.mjs"
+import { entriesSince, clearLogs } from "./logs.mjs"
 
 const realFetch = globalThis.fetch
 let calls = []
@@ -2202,4 +2203,23 @@ test("titles.mjs: cleanTitle reads every reply shape; the title book is bounded 
   book.defer("a:claude|/work/x", "Held", "", 30, "sess-y")
   expect(book.takePending("s:sess-y", "sess-y")).toEqual({ text: "Held", prev: "", at: 30 })
   expect(book.takePending("a:claude|/work/x")).toBeUndefined()
+})
+
+
+test("troubleshooting log records turn, send success and send failure", async () => {
+  clearLogs()
+  await exchange("anthropic", aUser, aToolUse)
+  minutes(4)
+  await exchange("anthropic", aResult, aFinal)
+  let rows = entriesSince(0)
+  expect(rows.some((e) => e.area === "turn" && e.message.includes("回合结束：完成"))).toBe(true)
+  expect(rows.some((e) => e.area === "send" && e.message.includes("发送成功"))).toBe(true)
+  clearLogs()
+  answer = () => new Response("nope", { status: 500, statusText: "Server Error" })
+  await exchange("anthropic", aUser, aToolUse, { session: "sess-2" })
+  minutes(4)
+  await exchange("anthropic", aResult, aToolUse, { session: "sess-2" })
+  await exchange("anthropic", aResult, aFinal, { session: "sess-2" })
+  rows = entriesSince(0)
+  expect(rows.some((e) => e.level === "error" && e.area === "send" && e.message.includes("发送失败"))).toBe(true)
 })

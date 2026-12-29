@@ -15,6 +15,19 @@ import { hasTools, opensTurn, ending, firstWords, compacting, continued, backgro
 import { interruptNote } from "./interrupts.mjs"
 import { send, usable } from "./channels.mjs"
 import { cleanTitle, createTitleBook } from "./titles.mjs"
+import { log, errorText, touchSend, sending } from "./logs.mjs"
+
+function noteError(area, e) {
+  log("error", area, `钩子异常: ${errorText(e)}`)
+}
+function turnLog(turn) {
+  return {
+    turn: turn?.id ?? "",
+    agent: turn?.agent ?? "",
+    project: turn?.cwd ? String(turn.cwd).replace(/[\\/]+$/, "").split(/[\\/]/).pop() : "",
+    session: turn?.session ?? "",
+  }
+}
 
 const MAX_TURNS = 500
 const STALE = 24 * 3600 * 1000
@@ -277,6 +290,7 @@ export function onRequest(body, ctx) {
     if (turn && !turn.nested && o.interrupts) {
       const cut = interruptNote(body, protocol)
       if (cut) {
+        log("warn", "turn", "检测到用户中断（Esc）", { ...turnLog(turn), by: cut })
         forget(key)
         closeInterruptedTurn(key, { ...turn }, t, cut, o, screen)
         turn = undefined
@@ -302,6 +316,7 @@ export function onRequest(body, ctx) {
       // not the end of the turn
       cancel(turn.failed.timer)
       turn.failed = null
+      log("info", "turn", "失败推送已取消，回合继续", turnLog(turn))
     } else if (turn && !resumed && opensTurn(body, protocol) && !turn.nested) {
       turn.start = t // a new message from the user starts the turn over
       restarted = true
@@ -324,6 +339,8 @@ export function onRequest(body, ctx) {
     // leave it out of the first call) takes the project name from later ones
     if (turn && !turn.nested && !turn.cwd && typeof ctx.cwd === "string" && ctx.cwd) turn.cwd = ctx.cwd
     if (turn && !turn.nested && !turn.session && typeof ctx.session === "string" && ctx.session) turn.session = ctx.session
+    if (turn && !turn.nested && opened) log("info", "turn", "回合开始", turnLog(turn))
+    else if (turn && !turn.nested && restarted) log("info", "turn", "用户发来新消息，回合重新开始", turnLog(turn))
     const bg = background(body, protocol)
     if (restarted || bg.launched.length || bg.stopped.length || bg.interim.length) turn.paused = false
     for (const id of bg.launched) {
@@ -364,7 +381,7 @@ export function onRequest(body, ctx) {
       }
       beat(o, screen, turn)
     }
-  } catch {}
+  } catch (e) { noteError("onRequest", e) }
   return undefined
 }
 
@@ -401,13 +418,19 @@ export function onResponse(reply, ctx) {
     // Claude Code's background agents are still at work: the main
     // conversation will be resumed when they stop, and that is the end
     if (!failed && turn.background.size > 0) {
+      if (!turn.nested) log("info", "turn", "后台 agent 仍在运行，暂缓结束回合", { ...turnLog(turn), background: turn.background.size })
       if (screen && !turn.nested && !turn.paused) {
         turn.paused = true
         screenWaiting(o, screen, turn)
       }
       return
     }
-    if (turn.nested || (failed && !o.errors)) { forget(key); return }
+    if (turn.nested) { forget(key); return }
+    if (failed && !o.errors) {
+      log("info", "turn", "请求失败，但未开启失败推送", turnLog(turn))
+      forget(key)
+      return
+    }
     const model = ctx?.model ?? turn.model
     if (!failed) {
       forget(key)
@@ -419,13 +442,16 @@ export function onResponse(reply, ctx) {
     // hold the push, and drop it if the conversation goes on
     const at = now()
     stopBeat(turn)
+    log("warn", "turn", "请求失败，等待重试或下一条消息", { ...turnLog(turn), holdSeconds: o.failureHoldSeconds })
     const timer = later(() => {
-      if (turns.get(turn.key) !== turn || turn.failed?.timer !== timer) return
-      forget(turn.key)
-      closeTurn(turn.key, { ...turn, model }, at, false, "", o, screen)
+      try {
+        if (turns.get(turn.key) !== turn || turn.failed?.timer !== timer) return
+        forget(turn.key)
+        closeTurn(turn.key, { ...turn, model }, at, false, "", o, screen)
+      } catch (e) { noteError("failure timer", e) }
     }, o.failureHoldSeconds * 1000)
     turn.failed = { at, timer }
-  } catch {}
+  } catch (e) { noteError("onResponse", e) }
   return
 }
 
@@ -443,8 +469,9 @@ export function onSignIn(ev, ctx) {
     if (now() - (accountSentAt.get(key) ?? -Infinity) < o.accountCooldownMinutes * 60_000) return
     accountSentAt.set(key, now())
     for (const [k, v] of accountSentAt) if (now() - v > STALE) accountSentAt.delete(k)
+    log("warn", "signin", "账号需要重新登录或登录即将到期", { provider: ev.provider ?? "", state: ev.state })
     dispatch(o.channels, signInMessage(ev, o))
-  } catch {}
+  } catch (e) { noteError("onSignIn", e) }
 }
 
 export function signInMessage(ev, o) {
@@ -463,17 +490,51 @@ export function signInMessage(ev, o) {
   }
 }
 
+function channelLabel(c, i) {
+  return `#${i + 1} ${c && typeof c.type === "string" ? c.type : "?"}`
+}
+
 function dispatch(channels, m) {
-  const job = Promise.all(channels.map((c) => send(c, m)))
-    .catch(() => {})
-    .finally(() => pending.delete(job))
+  if (!Array.isArray(channels) || !channels.length) return
+  const kind = m?.event?.kind ?? m?.tag ?? "push"
+  const title = oneLine(m?.title ?? "", 80)
+  sending(channels.length)
+  const job = Promise.all(channels.map((c, i) => {
+    const label = channelLabel(c, i)
+    const started = Date.now()
+    let p
+    try { p = Promise.resolve(send(c, m)) } catch (e) { p = Promise.reject(e) }
+    return p.then((r) => {
+      const ms = Date.now() - started
+      if (r?.ok) {
+        touchSend(true)
+        log("info", "send", `发送成功 · ${label}`, { channel: label, kind, title, ms, ...(r.status ? { status: r.status } : {}) })
+      } else {
+        touchSend(false)
+        log("error", "send", `发送失败 · ${label}: ${r?.error || "unknown"}`, { channel: label, kind, title, ms, ...(r.status ? { status: r.status } : {}) })
+      }
+      return r
+    }).catch((e) => {
+      touchSend(false)
+      log("error", "send", `发送异常 · ${label}: ${errorText(e)}`, { channel: label, kind, title, ms: Date.now() - started })
+      return { ok: false, error: errorText(e) }
+    }).finally(() => sending(-1))
+  })).catch((e) => {
+    log("error", "send", `发送任务异常: ${errorText(e)}`, { kind })
+  }).finally(() => pending.delete(job))
   pending.add(job)
 }
 
 function notify(key, turn, t, ok, text, o) {
   const ms = t - turn.start
-  if (ms < o.minMinutes * 60_000) return
-  if (now() - (sentAt.get(key) ?? -Infinity) < o.cooldownSeconds * 1000) return
+  if (ms < o.minMinutes * 60_000) {
+    log("info", "push", "未推送：回合时长不足", { ...turnLog(turn), ms, minMinutes: o.minMinutes })
+    return
+  }
+  if (now() - (sentAt.get(key) ?? -Infinity) < o.cooldownSeconds * 1000) {
+    log("info", "push", "未推送：会话推送冷却中", { ...turnLog(turn), cooldownSeconds: o.cooldownSeconds })
+    return
+  }
   sentAt.set(key, now())
   const m = message(turn, ms, ok, text, o)
   dispatch(o.channels, m)
@@ -482,6 +543,7 @@ function notify(key, turn, t, ok, text, o) {
 // a turn closed: the closing push, the screen's done/failed, and the turn
 // remembered so a title replying after it goes out under its id and seq
 function closeTurn(key, snap, t, ok, text, o, screen) {
+  log(ok ? "info" : "error", "turn", ok ? "回合结束：完成" : "回合结束：失败", { ...turnLog(snap), ok, ms: Math.max(0, t - snap.start) })
   notify(key, snap, t, ok, text, o)
   screenEnd(o, screen, snap, t, ok, text)
   titleBook.rememberEnded(snap, now())
@@ -495,6 +557,7 @@ function closeTurn(key, snap, t, ok, text, o, screen) {
 // request that carried the note, the first moment the gateway can know.
 function closeInterruptedTurn(key, snap, t, by, o, screen) {
   const ms = Math.max(0, t - snap.start)
+  log("warn", "turn", "回合结束：用户中断", { ...turnLog(snap), by, ms })
   if (o.channels.length && ms >= o.minMinutes * 60_000 && now() - (sentAt.get(key) ?? -Infinity) >= o.cooldownSeconds * 1000) {
     sentAt.set(key, now())
     dispatch(o.channels, interruptedMessage(snap, ms, o, by))
@@ -743,6 +806,7 @@ function titleReply(reply, ctx, info) {
   const session = info.session || found.turn?.session || ""
   const prev = titleBook.remember(found.base, text, t, session)
   if (prev === null) return // asked again, same title: nothing new to say
+  log("info", "title", "会话标题已缓存", { title: text, previous: prev || "", session, base: found.base })
   if (found.turn) { screenTitle(o, ch, found.turn, text, prev); return }
   titleBook.defer(found.base, text, prev, t, session)
 }
@@ -758,8 +822,13 @@ function beat(o, ch, turn) {
     turn.heartbeat = later(() => {
       turn.heartbeat = null
       if (turns.get(turn.key) !== turn || turn.failed) return
-      screenHeartbeat(o, ch, turn, now())
-      arm()
+      try {
+        screenHeartbeat(o, ch, turn, now())
+      } catch (e) {
+        log("error", "heartbeat", `心跳发送异常: ${errorText(e)}`, turnLog(turn))
+      } finally {
+        if (turns.get(turn.key) === turn && !turn.failed) arm()
+      }
     }, every)
   }
   arm()

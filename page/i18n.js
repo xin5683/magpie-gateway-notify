@@ -49,7 +49,25 @@
     "Server酱": { ja: "Server酱", de: "Server酱" },
     "Feishu": { zh: "飞书", "zh-TW": "飛書", ja: "Feishu", de: "Feishu" },
     "DingTalk": { zh: "钉钉", "zh-TW": "釘釘", ja: "DingTalk", de: "DingTalk" },
-    "WeCom": { zh: "企业微信", "zh-TW": "企業微信", ja: "WeCom", de: "WeCom" }
+    "WeCom": { zh: "企业微信", "zh-TW": "企業微信", ja: "WeCom", de: "WeCom" },
+    "Logs (troubleshooting)": { zh: "运行日志（排查问题）", "zh-TW": "執行日誌（排查問題）", ja: "ログ（トラブルシューティング）", de: "Protokoll (Fehlersuche)" },
+    "The latest 500 log entries are kept in memory for troubleshooting and cleared when the plugin restarts.": { zh: "内存中保留最近 500 条日志用于排查问题，插件重启后清空。", "zh-TW": "記憶體中保留最近 500 筆日誌用於排查問題，外掛重新啟動後清空。", ja: "最新 500 件のログをメモリに保持します（プラグイン再起動で消去）。", de: "Die letzten 500 Protokolleinträge bleiben zum Debuggen im Speicher und werden beim Neustart gelöscht." },
+    "All levels": { zh: "全部级别", "zh-TW": "全部層級", ja: "すべてのレベル", de: "Alle Stufen" },
+    "Info": { zh: "信息", "zh-TW": "資訊", ja: "情報", de: "Info" },
+    "Warn": { zh: "警告", "zh-TW": "警告", ja: "警告", de: "Warnung" },
+    "Error": { zh: "错误", "zh-TW": "錯誤", ja: "エラー", de: "Fehler" },
+    "Log service unavailable": { zh: "日志服务不可用", "zh-TW": "日誌服務無法使用", ja: "ログサービスに接続できません", de: "Protokolldienst nicht erreichbar" },
+    "No log entries yet": { zh: "暂无日志", "zh-TW": "尚無日誌", ja: "ログはまだありません", de: "Noch keine Einträge" },
+    "Entries": { zh: "条数", "zh-TW": "筆數", ja: "件数", de: "Einträge" },
+    "Last activity": { zh: "最近活动", "zh-TW": "最近活動", ja: "最終更新", de: "Letzte Aktivität" },
+    "Sending in flight": { zh: "发送中", "zh-TW": "發送中", ja: "送信中", de: "Wird gesendet" },
+    "Sent": { zh: "成功", "zh-TW": "成功", ja: "成功", de: "Gesendet" },
+    "Failed": { zh: "失败", "zh-TW": "失敗", ja: "失敗", de: "Fehlgeschlagen" },
+    "Copy logs": { zh: "复制日志", "zh-TW": "複製日誌", ja: "ログをコピー", de: "Protokoll kopieren" },
+    "Clear logs": { zh: "清空日志", "zh-TW": "清空日誌", ja: "ログを消去", de: "Protokoll leeren" },
+    "Copied": { zh: "已复制", "zh-TW": "已複製", ja: "コピーしました", de: "Kopiert" },
+    "Could not copy": { zh: "复制失败", "zh-TW": "複製失敗", ja: "コピーできませんでした", de: "Kopieren fehlgeschlagen" },
+    "Cleared": { zh: "已清空", "zh-TW": "已清空", ja: "消去しました", de: "Geleert" }
   }
   var lang = "en"
   var listeners = []
